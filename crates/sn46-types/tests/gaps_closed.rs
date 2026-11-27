@@ -182,3 +182,15 @@ fn a_customer_who_left_is_told_nothing_and_failures_on_our_side_blame_no_slot() 
     assert!(!AttemptFailure::Abandoned.blames_slot() && !AttemptFailure::Abandoned.try_next_slot());
     assert!(AttemptFailure::BrokeStream.blames_slot());
 }
+
+#[test]
+fn the_report_names_the_model_the_provider_used_safely_and_bounded() {
+    // G9: `UpstreamReport` carries the provider's own model id for `ModelMismatch`, made safe to
+    // log and at most 128 bytes, with a three-state check and the usage flaw kept.
+    use sn46_types::upstream::{RAW_MODEL_BYTES_MAX, RawModel, UsageError, UsageReport};
+    let odd = RawModel::from_provider("deepseek/v4 \"x\"\n\u{1b}".as_bytes());
+    assert_eq!(odd.as_str(), "deepseek/v4__x___");
+    let long = RawModel::from_provider(&[b'a'; 1_000]);
+    assert_eq!(long.as_str().len(), RAW_MODEL_BYTES_MAX);
+    assert_eq!(UsageReport::Flawed(UsageError::Duplicate).tokens(), None);
+}
