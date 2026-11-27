@@ -213,7 +213,7 @@ fn every_declared_event_is_well_formed_and_is_one_template() {
 
 #[test]
 fn the_generated_catalogue_classifies_every_event_as_declared() {
-    for module in ["router", "signer", "proxy"] {
+    for module in sn46_log::events::MODULES.iter().copied() {
         let text = catalogue::toml(module, ALL);
         let file: RuleFile = toml::from_str(&text)
             .unwrap_or_else(|e| panic!("{module}: the watcher would not load this: {e}\n{text}"));
@@ -249,7 +249,7 @@ fn the_generated_catalogue_classifies_every_event_as_declared() {
 #[test]
 fn catalogue_is_up_to_date() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalogue");
-    for module in ["router", "signer", "proxy"] {
+    for module in sn46_log::events::MODULES.iter().copied() {
         let want = catalogue::toml(module, ALL);
         let path = dir.join(format!("{module}.toml"));
         if std::env::var("UPDATE_CATALOGUE").is_ok() {

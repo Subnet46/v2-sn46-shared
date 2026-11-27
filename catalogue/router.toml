@@ -255,65 +255,45 @@ class = "routine"
 floor = 20
 
 [[rule]]
-starts = "control heartbeat"
-field = "event=ControlHeartbeat"
-class = "ignore"
-
-[[rule]]
-starts = "canary ran"
-field = "event=Canary"
-class = "ignore"
-
-[[rule]]
-starts = "canary failed"
-field = "event=CanaryFailed"
+starts = "hedge sent"
+field = "event=HedgeFired"
 class = "routine"
-floor = 20
+floor = 600
 
 [[rule]]
-starts = "proxy attested"
-field = "event=Attested"
-class = "ignore"
-
-[[rule]]
-starts = "proxy failed attestation"
-field = "event=AttestationFailed"
+starts = "hedge lost and paid by us"
+field = "event=HedgeLost"
 class = "routine"
-floor = 20
+floor = 600
 
 [[rule]]
-starts = "proxy identity changed"
-field = "event=IdentityChanged"
+starts = "settlement recovered from a proxy"
+field = "event=SettlementRecovered"
 class = "routine"
-floor = 40
+floor = 5
 
 [[rule]]
-starts = "attestation collateral is stale"
-field = "event=CollateralStale"
+starts = "control snapshot is stale"
+field = "event=SnapshotStale"
 class = "serious"
 severity = "warning"
-check = "attestation_collateral"
+check = "snapshot_stale"
 
 [[rule]]
-starts = "miner registered"
-field = "event=Registered"
+starts = "control snapshot applied"
+field = "event=SnapshotApplied"
 class = "ignore"
 
 [[rule]]
-starts = "registration refused"
-field = "event=RegistrationRefused"
-class = "routine"
-floor = 60
+starts = "router delegation expires soon"
+field = "event=DelegationExpiring"
+class = "serious"
+severity = "warning"
+check = "delegation_expiry"
 
 [[rule]]
-starts = "slot rejected at probe"
-field = "event=SlotRejected"
-class = "routine"
-floor = 60
-
-[[rule]]
-starts = "payee hotkey belongs to the owner coldkey"
-field = "event=PayeeOwnedByOwner"
+starts = "assertion failed in the canary build"
+field = "event=CanaryAssert"
 class = "serious"
 severity = "critical"
-check = "payee_ownership"
+check = "canary_assert"

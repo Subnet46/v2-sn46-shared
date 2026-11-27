@@ -5,7 +5,7 @@ use std::fmt::Write;
 use sn46_types::error::{Failure, Scrubbed};
 use sn46_types::ids::{
     AttemptNo, Block, CustomerId, EpochId, Hotkey, KeyId, Model, Netuid, Provider, ProxyIdentity,
-    RateVersion, RequestId, SlotId, SlotNo, Uid, UnixMillis,
+    RateVersion, RequestId, RouterInstance, SlotId, SlotNo, Uid, UnixMillis,
 };
 use sn46_types::outcome::{AttemptFailure, FaultSide};
 use sn46_types::units::{Amount, Side, Units};
@@ -59,7 +59,8 @@ get_value!(
     UnixMillis,
     AttemptNo,
     SlotNo,
-    Units
+    Units,
+    RouterInstance
 );
 
 impl LogValue for SlotId {

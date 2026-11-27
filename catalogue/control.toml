@@ -1,0 +1,101 @@
+# Generated from sn46-log's event declarations for module "control". Do not edit:
+# change the events and regenerate (the test `catalogue_is_up_to_date` checks this file).
+
+[[rule]]
+starts = "control heartbeat"
+field = "event=ControlHeartbeat"
+class = "ignore"
+
+[[rule]]
+starts = "canary ran"
+field = "event=Canary"
+class = "ignore"
+
+[[rule]]
+starts = "canary failed"
+field = "event=CanaryFailed"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "proxy attested"
+field = "event=Attested"
+class = "ignore"
+
+[[rule]]
+starts = "proxy failed attestation"
+field = "event=AttestationFailed"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "proxy identity changed"
+field = "event=IdentityChanged"
+class = "routine"
+floor = 40
+
+[[rule]]
+starts = "attestation collateral is stale"
+field = "event=CollateralStale"
+class = "serious"
+severity = "warning"
+check = "attestation_collateral"
+
+[[rule]]
+starts = "miner registered"
+field = "event=Registered"
+class = "ignore"
+
+[[rule]]
+starts = "registration refused"
+field = "event=RegistrationRefused"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "slot rejected at probe"
+field = "event=SlotRejected"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "miner deregistered"
+field = "event=ProxyDeregistered"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "slot flagged by a canary"
+field = "event=CanaryFlagged"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "slot excluded after canary failures"
+field = "event=SlotExcluded"
+class = "routine"
+floor = 10
+
+[[rule]]
+starts = "slot restored after a passing canary"
+field = "event=SlotRestored"
+class = "ignore"
+
+[[rule]]
+starts = "issuer delegation expires soon"
+field = "event=IssuerExpiring"
+class = "serious"
+severity = "critical"
+check = "issuer_expiry"
+
+[[rule]]
+starts = "snapshot published"
+field = "event=SnapshotPublished"
+class = "ignore"
+
+[[rule]]
+starts = "payee hotkey belongs to the owner coldkey"
+field = "event=PayeeOwnedByOwner"
+class = "serious"
+severity = "critical"
+check = "payee_ownership"
