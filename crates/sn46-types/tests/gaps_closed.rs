@@ -63,11 +63,11 @@ fn a_yuma_row_is_stored_in_the_shape_the_chain_keeps() {
     let raw = vec![(uid(1), 20_000), (uid(2), 20_000)];
     assert_eq!(
         WeightRow::for_mode(ConsensusMode::Yuma, raw.clone(), (uid(0), 25_535)),
-        Err(RowError::Sum)
+        Err(RowError::NotMaxUpscaled)
     );
     assert!(WeightRow::for_mode(ConsensusMode::Null, raw, (uid(0), 25_535)).is_ok());
     // The dead-man row is valid in both modes.
-    let burn = WeightRow::all_burn(uid(0));
+    let burn = WeightRow::all_burn(ConsensusMode::Yuma, uid(0));
     assert_eq!(
         WeightRow::for_mode(ConsensusMode::Yuma, vec![], (uid(0), u16::MAX)).unwrap().burn(),
         burn.burn()

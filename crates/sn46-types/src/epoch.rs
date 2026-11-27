@@ -147,12 +147,18 @@ pub struct EpochSummary {
 
 /// The total every row sums to.
 pub const WEIGHT_SUM: u32 = 65_535;
+/// Most payees one row carries.
+pub const ROW_PAYEES_MAX: usize = 4_096;
 crate::static_check!(WEIGHT_SUM == u16::MAX as u32, "one weight can carry the whole row");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RowError {
-    #[error("weights are not in the shape the consensus mode needs")]
+    #[error("more entries than a row can carry")]
+    TooManyEntries,
+    #[error("a raw row must sum to 65,535")]
     Sum,
+    #[error("a Yuma row must have 65,535 as its largest entry")]
+    NotMaxUpscaled,
     #[error("a UID appears twice")]
     Duplicate,
     #[error("the burn UID is also a payee")]
@@ -236,6 +242,9 @@ impl WeightRow {
         burn: (Uid, u16),
     ) -> Result<Self, RowError> {
         entries.retain(|(_, weight)| *weight > 0);
+        if entries.len() > ROW_PAYEES_MAX {
+            return Err(RowError::TooManyEntries);
+        }
         entries.sort_unstable_by_key(|(uid, _)| *uid);
         let mut sum = u32::from(burn.1);
         let mut largest = burn.1;
@@ -251,23 +260,20 @@ impl WeightRow {
             largest = largest.max(*weight);
             previous = Some(*uid);
         }
-        let shaped = match shape {
-            RowShape::SumsToFull => sum == WEIGHT_SUM,
-            RowShape::MaxIsFull => largest == u16::MAX,
-        };
-        if !shaped {
-            return Err(RowError::Sum);
+        match shape {
+            RowShape::SumsToFull if sum != WEIGHT_SUM => return Err(RowError::Sum),
+            RowShape::MaxIsFull if largest != u16::MAX => return Err(RowError::NotMaxUpscaled),
+            RowShape::SumsToFull | RowShape::MaxIsFull => {}
         }
         let row = Self { entries, burn, shape };
         row.debug_check();
         Ok(row)
     }
     /// Pays nobody, burns the pool. Submitted when nothing is owed and when the signer cannot trust
-    /// its inputs.
-    pub fn all_burn(burn_uid: Uid) -> Self {
-        // One entry of 65,535 satisfies both shapes, so the dead-man row is valid in either mode.
-        let row =
-            Self { entries: Vec::new(), burn: (burn_uid, u16::MAX), shape: RowShape::SumsToFull };
+    /// its inputs. One entry of 65,535 has both shapes; the row is labelled for `mode`.
+    pub fn all_burn(mode: ConsensusMode, burn_uid: Uid) -> Self {
+        let shape = RowShape::for_mode(mode);
+        let row = Self { entries: Vec::new(), burn: (burn_uid, u16::MAX), shape };
         row.debug_check();
         row
     }
@@ -290,10 +296,49 @@ impl WeightRow {
             "burn is not a payee"
         );
         debug_assert!(self.entries.is_sorted_by(|a, b| a.0 < b.0), "sorted, no duplicates");
-        debug_assert!(self.entries.len() <= usize::from(u16::MAX), "more payees than UIDs exist");
+        debug_assert!(self.entries.len() <= ROW_PAYEES_MAX, "more payees than a row carries");
     }
     pub const fn shape(&self) -> RowShape {
         self.shape
+    }
+    /// The consensus mode the row is shaped for.
+    pub const fn mode(&self) -> ConsensusMode {
+        match self.shape {
+            RowShape::SumsToFull => ConsensusMode::Null,
+            RowShape::MaxIsFull => ConsensusMode::Yuma,
+        }
+    }
+    /// All weights, burn included. At most 65,535 x 4,097, so it fits.
+    pub fn sum(&self) -> u32 {
+        let miners = self.entries.iter().fold(0u32, |sum, (_, w)| sum.saturating_add((*w).into()));
+        miners.saturating_add(u32::from(self.burn.1))
+    }
+    /// The largest weight, burn included.
+    pub fn largest(&self) -> u16 {
+        let miners = self.entries.iter().map(|(_, weight)| *weight).max().unwrap_or(0);
+        miners.max(self.burn.1)
+    }
+    /// The weight of one UID: zero when it is not in the row. The burn UID has the burn weight.
+    pub fn weight_of(&self, uid: Uid) -> u16 {
+        if uid == self.burn.0 {
+            return self.burn.1;
+        }
+        let found = self.entries.binary_search_by_key(&uid, |(entry, _)| *entry);
+        found.ok().and_then(|at| self.entries.get(at)).map_or(0, |(_, weight)| *weight)
+    }
+    /// The row as `Weights[netuid, validator]` reads once it has landed: every non-zero entry,
+    /// burn included, sorted by UID. An audit of a summary is not complete until the row it
+    /// recomputed has been compared with this read from the chain: a summary with a paid line
+    /// deleted can be consistent in itself (under Yuma the burn weight is 65,535 either way).
+    pub fn stored(&self) -> Vec<(Uid, u16)> {
+        let mut stored = self.entries.clone();
+        if self.burn.1 > 0 {
+            stored.push(self.burn);
+            stored.sort_unstable_by_key(|(uid, _)| *uid);
+        }
+        debug_assert!(stored.is_sorted_by(|a, b| a.0 < b.0), "the burn UID is not a payee");
+        debug_assert!(!stored.is_empty(), "never empty");
+        stored
     }
     pub fn entries(&self) -> &[(Uid, u16)] {
         &self.entries
@@ -402,7 +447,7 @@ mod tests {
         assert_eq!(WeightRow::new(vec![(u(0), 5)], (u(0), 65_530)), Err(RowError::BurnIsPayee));
         let row = WeightRow::new(vec![(u(9), 100), (u(3), 0), (u(2), 35)], (u(0), 65_400)).unwrap();
         assert_eq!(row.entries(), &[(u(2), 35), (u(9), 100)], "sorted, zero weights dropped");
-        assert_eq!(WeightRow::all_burn(u(0)).burn(), (u(0), 65_535));
+        assert_eq!(WeightRow::all_burn(ConsensusMode::Null, u(0)).burn(), (u(0), 65_535));
     }
 
     #[test]
