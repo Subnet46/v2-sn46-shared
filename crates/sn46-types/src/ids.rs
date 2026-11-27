@@ -358,9 +358,20 @@ numeric_id!(
     Netuid(u16)
 );
 numeric_id!(
+    /// One router process, as named in its delegation.
+    RouterInstance(u16)
+);
+numeric_id!(
     /// A registered neuron on a subnet.
     Uid(u16)
 );
+/// Who is paid for an attempt: a miner's UID, or our own `house` proxy, which is paid nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Payee {
+    Uid(Uid),
+    House,
+}
+
 numeric_id!(
     /// A block height.
     Block(u64)

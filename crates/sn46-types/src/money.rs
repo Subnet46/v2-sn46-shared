@@ -15,6 +15,23 @@ pub enum Funding {
     Promo,
 }
 
+impl Funding {
+    /// A stable number for binary records. Never reused, never renumbered.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Cash => 1,
+            Self::Promo => 2,
+        }
+    }
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Cash),
+            2 => Some(Self::Promo),
+            _ => None,
+        }
+    }
+}
+
 /// Money set aside for one request. It is not `Clone` and has no public constructor for callers:
 /// the only way to get one is [`Wallets::hold`], and the only things to do with it are
 /// [`Wallets::settle`] (through a [`Settlement`]) or [`Wallets::release`]. Both take it by value,

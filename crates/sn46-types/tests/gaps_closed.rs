@@ -29,9 +29,11 @@ fn an_output_limit_read_from_outside_obeys_its_range() {
 #[test]
 fn an_envelope_with_an_impossible_output_limit_does_not_decode() {
     let mut bytes = [0u8; ENVELOPE_LEN];
-    bytes[0..3].copy_from_slice(b"E1\x01");
+    bytes[0..3].copy_from_slice(b"E2\x01");
     bytes[3] = 1; // attempt
     bytes[5] = 1; // slot
+    bytes[111] = 1; // prompt bound
+    bytes[116] = 1; // cash
     for (limit, ok) in
         [(0u32, false), (1, true), (65_536, true), (65_537, false), (u32::MAX, false)]
     {

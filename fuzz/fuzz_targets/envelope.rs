@@ -1,4 +1,4 @@
-//! Any 96 bytes as an envelope. Decoding never panics, and one envelope has exactly one encoding:
+//! Any 120 bytes as an envelope. Decoding never panics, and one envelope has exactly one encoding:
 //! if two byte strings decoded to the same envelope, a signature over one would stand for the
 //! other.
 #![no_main]
@@ -18,9 +18,13 @@ fuzz_target!(|data: [u8; ENVELOPE_LEN]| {
     check(&data);
     // With a valid header patched in, so the rest of the record is explored too.
     let mut patched = data;
-    patched[0..3].copy_from_slice(b"E1\x01");
-    patched[7] = 0;
+    patched[0..3].copy_from_slice(b"E2\x01");
     patched[6] &= 1;
+    patched[7] &= 1; // hedge only: a house payee needs zero uid bytes
+    let bound = u32::from_be_bytes([patched[108], patched[109], patched[110], patched[111]]) | 1;
+    patched[108..112].copy_from_slice(&bound.to_be_bytes());
+    patched[116] = 1 + patched[116] % 2;
+    patched[117..120].copy_from_slice(&[0, 0, 0]);
     let accepted = check(&patched);
     // Then exactly three things can still refuse it: a zero attempt, a zero slot, an impossible
     // output limit.
