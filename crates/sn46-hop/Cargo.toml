@@ -9,6 +9,10 @@ description = "What both ends of the router-proxy hop agree on: the envelope che
 # Dev builds only: the throwaway trust kit and the `sn46-devkeys` tool. Release builds refuse it.
 dev = ["sn46-types/dev"]
 
+[[bin]]
+name = "sn46-devkeys"
+required-features = ["dev"]
+
 [lints]
 workspace = true
 
