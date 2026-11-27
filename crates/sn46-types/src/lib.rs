@@ -23,6 +23,14 @@
 //! [`epoch`], [`count`].
 #![forbid(unsafe_code)]
 
+// The `dev` feature (here the fake provider; in sn46-hop, which turns this one on, the trust kit
+// and the test-only accept path) must never be in a release build. Dev builds keep debug
+// assertions on, so a `dev` build without them is a release build by mistake. A canary build
+// also keeps assertions on and cannot be told apart from a dev build here: whatever builds the
+// canary image must refuse `dev` itself.
+#[cfg(all(feature = "dev", not(debug_assertions)))]
+compile_error!("the `dev` feature is for builds with debug assertions only, never a release build");
+
 /// A check the compiler makes: the relationships between constants, and type sizes. It cannot fail
 /// at run time, so it is the one place a panic is written out (the house rule is `debug_assert!`
 /// for everything that runs).

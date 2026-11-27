@@ -5,6 +5,10 @@ version.workspace = true
 publish.workspace = true
 description = "DRAFT: core types and traits for SN46 v2. No behaviour, no I/O."
 
+[features]
+# Dev builds only: the fake provider for load tests and rehearsals. Release builds refuse it.
+dev = []
+
 [lints]
 workspace = true
 

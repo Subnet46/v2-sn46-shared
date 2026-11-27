@@ -467,6 +467,7 @@ pub const SCRUBBED_MAX_CHARS: usize = 300;
 /// Names that must never appear in what a customer reads: every provider, common spellings, and
 /// words that would describe how we serve.
 const HIDDEN: &[&str] = &[
+    // Every launch provider (`Provider::scrub_names`; a test keeps the two in step).
     "deepinfra",
     "deep infra",
     "cheaperinference",
@@ -474,12 +475,38 @@ const HIDDEN: &[&str] = &[
     "surplusintelligence",
     "surplus intelligence",
     "surplus",
+    "openscale",
+    "open scale",
+    "libertai",
+    "libert.ai",
+    "libert ai",
+    "fireworks",
+    "engy",
+    "inference.net",
+    "inferencenet",
+    "kuzco",
+    "telnyx",
+    "nearai",
+    "near.ai",
+    "near ai",
+    "near-ai",
+    "primeintellect",
+    "prime intellect",
+    "prime-intellect",
+    "redpill",
+    "red pill",
+    "phala",
+    "opencode",
+    "open code",
+    "nanogpt",
+    "nano-gpt",
+    "nano gpt",
+    // Other gateways and hosts, and words that would describe how we serve.
     "runware",
     "openrouter",
     "togetherai",
     "together.ai",
     "together ai",
-    "fireworks",
     "novita",
     "nebius",
     "chutes",
@@ -624,6 +651,22 @@ impl fmt::Debug for Scrubbed {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn every_provider_name_is_hidden() {
+        for provider in crate::ids::Provider::ALL {
+            assert!(!provider.scrub_names().is_empty(), "{provider:?} has no scrub names");
+            for name in provider.scrub_names() {
+                assert!(HIDDEN.contains(name), "{name} ({provider:?}) is not hidden");
+                let scrubbed = Scrubbed::from_provider(
+                    &format!("error from {name}: try later"),
+                    Model::DeepSeekV41Flash,
+                    "",
+                );
+                assert!(!scrubbed.as_str().to_ascii_lowercase().contains(name), "{name} survived");
+            }
+        }
+    }
     use super::*;
     use crate::units::{Amount, Units};
 
