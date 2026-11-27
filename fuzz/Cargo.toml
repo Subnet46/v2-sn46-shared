@@ -17,6 +17,8 @@ libfuzzer-sys = "0.4"
 serde_json = "1"
 sn46-log = { path = "../crates/sn46-log" }
 sn46-types = { path = "../crates/sn46-types" }
+# The spool record's checksum, to patch it in.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # Fuzzing is where debug_assert! earns its keep: optimised code, assertions and overflow checks on.
 [profile.release]
@@ -72,3 +74,9 @@ path = "fuzz_targets/log_line.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "spool_record"
+path = "fuzz_targets/spool_record.rs"
+test = false
+doc = false

@@ -248,6 +248,7 @@ dependencies = [
  "serde_json",
  "sn46-log",
  "sn46-types",
+ "xxhash-rust",
 ]
 
 [[package]]

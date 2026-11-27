@@ -53,6 +53,7 @@ pub mod error;
 pub mod ids;
 pub mod money;
 pub mod outcome;
+pub mod record;
 pub mod registry;
 pub mod request;
 pub mod routing;

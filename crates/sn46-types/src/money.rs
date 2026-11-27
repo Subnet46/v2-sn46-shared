@@ -9,10 +9,13 @@ use crate::units::{Charge, Owed, RateCard};
 /// What paid for a request. Decision: free credit is on us and miners are paid regardless, so this
 /// never caps miner pay; it decides which upstream serves (promo traffic goes to our own keys) and
 /// feeds reporting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Funding {
     Cash,
     Promo,
+    /// The control plane's canary customer: on us, like promo, but served by miners so their
+    /// slots are tested (P5).
+    Canary,
 }
 
 impl Funding {
@@ -21,12 +24,14 @@ impl Funding {
         match self {
             Self::Cash => 1,
             Self::Promo => 2,
+            Self::Canary => 3,
         }
     }
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::Cash),
             2 => Some(Self::Promo),
+            3 => Some(Self::Canary),
             _ => None,
         }
     }
@@ -141,29 +146,17 @@ pub trait Rates: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     pub customer: crate::ids::CustomerId,
-    pub amount: Charge,
-    pub expires_at: crate::ids::UnixMillis,
-    /// Increases with every lease the ledger grants this router for this customer: fences a late
-    /// return.
-    pub token: u64,
-}
-
-/// Everything the ledger writes for one finished request: who, what, at which rate, and the
-/// amounts. This is what crosses from a router to the ledger, so it carries the request id that
-/// makes the write idempotent (found by the wallet hunt: `Settled` alone has no identity).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettlementRecord {
-    pub request: RequestId,
-    pub caller: Caller,
-    pub slot: crate::ids::SlotId,
-    pub provider: crate::ids::Provider,
-    pub model: Model,
-    pub rate: crate::ids::RateVersion,
-    pub tokens: crate::units::Tokens,
-    pub counted_by: crate::units::CountSource,
+    /// The pot it was cut from: one lease per pot (M15).
     pub funding: Funding,
-    /// The lease this was admitted against.
-    pub lease_token: u64,
-    pub settled: Settled,
-    pub settled_at: crate::ids::UnixMillis,
+    pub amount: Charge,
+    /// How long the router may admit against it, in milliseconds from the moment the router
+    /// receives it, on the router's monotonic clock. Never a wall-clock time, so a clock step
+    /// cannot expire every lease at once (O3).
+    pub lifetime_millis: u32,
+    /// The ledger's id for the lease. Increases with every lease the ledger grants this router
+    /// for this customer: fences a late return.
+    pub token: u64,
+    /// The router's id for the call that asked for it; asking again with the same id returns this
+    /// grant, never a second one (O4).
+    pub call_id: u64,
 }

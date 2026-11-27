@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AttemptNo, Provider, RequestId, SlotId};
+use crate::ids::{AttemptNo, Payee, Provider, RequestId, SlotId};
 use crate::money::{Hold, Settled};
 use crate::units::{Amount, CountSource, Tokens};
 
@@ -72,14 +72,29 @@ impl Served {
 #[derive(Debug)]
 pub struct Settlement {
     hold: Hold,
-    slot: SlotId,
-    provider: Provider,
+    attempt: AttemptFacts,
     served: Served,
 }
 
+/// What the settlement record needs to know about the attempt that served (P0 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptFacts {
+    pub attempt: AttemptNo,
+    pub payee: Payee,
+    /// `None` exactly when the payee is the house.
+    pub slot: Option<SlotId>,
+    pub group: u16,
+    pub provider: Provider,
+    /// From the proxy's report; 0 when it sent none.
+    pub ttft_ms: u32,
+    pub tokens_per_sec: u32,
+    pub hedge: crate::record::HedgeRole,
+}
+
 impl Settlement {
-    pub fn new(hold: Hold, slot: SlotId, provider: Provider, served: Served) -> Self {
-        Self { hold, slot, provider, served }
+    pub fn new(hold: Hold, attempt: AttemptFacts, served: Served) -> Self {
+        debug_assert_eq!(attempt.slot.is_none(), attempt.payee == Payee::House);
+        Self { hold, attempt, served }
     }
     pub const fn hold(&self) -> &Hold {
         &self.hold
@@ -87,11 +102,11 @@ impl Settlement {
     pub const fn request(&self) -> RequestId {
         self.hold.request()
     }
-    pub const fn slot(&self) -> SlotId {
-        self.slot
+    pub const fn attempt(&self) -> &AttemptFacts {
+        &self.attempt
     }
     pub const fn provider(&self) -> Provider {
-        self.provider
+        self.attempt.provider
     }
     pub const fn served(&self) -> &Served {
         &self.served
@@ -107,8 +122,9 @@ impl Settlement {
             if self.served.charges_customer() { rate.price().priced(tokens) } else { Amount::ZERO };
         let charged = priced.min(held);
         let shortfall = priced.checked_sub(charged).unwrap_or(Amount::ZERO);
-        let owed =
-            if self.served.pays_miner() { rate.payout().priced(tokens) } else { Amount::ZERO };
+        // Our own keys (the house) are paid nothing: the cost is ours (P3).
+        let pays = self.served.pays_miner() && self.attempt.payee != Payee::House;
+        let owed = if pays { rate.payout().priced(tokens) } else { Amount::ZERO };
         let settled = Settled { priced, charged, shortfall, owed, fresh: true };
         settled.debug_check(held);
         // The decisions, restated as checks.
@@ -174,7 +190,7 @@ pub struct AttemptRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{CustomerId, Hotkey, KeyId, Model, RateVersion, SlotNo};
+    use crate::ids::{CustomerId, Hotkey, KeyId, Model, RateVersion, SlotNo, Uid};
     use crate::money::Funding;
     use crate::request::Caller;
     use crate::units::{PerToken, TokenCounts};
@@ -204,8 +220,36 @@ mod tests {
             .unwrap()
     }
     fn settle(served: Served, held: u64, funding: Funding) -> (u64, u64, u64) {
-        let s = Settlement::new(hold(held, funding), slot(), Provider::DeepInfra, served).compute();
+        let facts = AttemptFacts {
+            attempt: AttemptNo::FIRST,
+            payee: Payee::Uid(Uid::new(3)),
+            slot: Some(slot()),
+            group: 1,
+            provider: Provider::DeepInfra,
+            ttft_ms: 0,
+            tokens_per_sec: 0,
+            hedge: crate::record::HedgeRole::None,
+        };
+        let s = Settlement::new(hold(held, funding), facts, served).compute();
         (s.charged.units().get(), s.owed.units().get(), s.shortfall.units().get())
+    }
+
+    #[test]
+    fn the_house_is_owed_nothing() {
+        let house = AttemptFacts {
+            attempt: AttemptNo::FIRST,
+            payee: Payee::House,
+            slot: None,
+            group: 1,
+            provider: Provider::DeepInfra,
+            ttft_ms: 0,
+            tokens_per_sec: 0,
+            hedge: crate::record::HedgeRole::None,
+        };
+        let served = Served::Completed { provider: t(1_000, 500), ours: None };
+        let s = Settlement::new(hold(1_000_000_000, Funding::Cash), house, served).compute();
+        assert_eq!(s.owed, Amount::ZERO);
+        assert_eq!(s.charged.units().get(), 1_000 * 3_300 + 500 * 13_200, "the customer pays");
     }
 
     #[test]
