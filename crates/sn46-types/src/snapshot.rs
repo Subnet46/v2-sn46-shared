@@ -1,0 +1,858 @@
+//! The control plane's signed snapshot (P0 §7, ADR 0017): the one view of the world routers act
+//! on. Proxies, attestation policies, the whitelist, slots taken out by canaries, rate cards, speed
+//! factors and revocations, with a version that only goes up.
+//!
+//! Canonical JSON: fields in declaration order, every list sorted by its key with no duplicates,
+//! no maps, and [`Snapshot::parse`] refuses any bytes that do not re-serialise to themselves. So
+//! the bytes control signs are the only spelling of that snapshot. The signature is checked by
+//! the caller (`sn46-hop`) against control's delegation chain.
+
+use serde::{Deserialize, Serialize};
+
+use crate::attest::OsMeasurements;
+use crate::ids::{Coldkey, Hotkey, Model, Provider, Uid, UnixSecs};
+use crate::request::ServingMode;
+use crate::trust::SignedRevocations;
+use crate::units::{MinerSide, Rate, RateCard};
+
+/// Limits on every list, so a snapshot is bounded whoever built it.
+pub const SNAPSHOT_BYTES_MAX: usize = 8 * 1024 * 1024;
+pub const PROXIES_MAX: usize = 4_096;
+pub const POLICIES_MAX: usize = 16;
+pub const POLICY_OS_MAX: usize = 16;
+pub const POLICY_IMAGES_MAX: usize = 64;
+pub const WHITELIST_MAX: usize = 256;
+pub const EXCLUDED_MAX: usize = 16_384;
+pub const RATE_CARDS_MAX: usize = 64;
+pub const SPEED_MAX: usize = 16_384;
+pub const ENDPOINT_BYTES_MAX: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("larger than {SNAPSHOT_BYTES_MAX} bytes")]
+    TooLarge,
+    #[error("not a snapshot document")]
+    Malformed,
+    #[error("a list is over its limit")]
+    TooMany,
+    #[error("a list is not sorted by its key, or names one key twice")]
+    Order,
+    #[error("an endpoint is not an https URL we accept")]
+    Endpoint,
+    #[error("a proxy names a policy the snapshot does not carry")]
+    UnknownPolicy,
+    #[error("a whitelist row has a zero body limit or output floor")]
+    Whitelist,
+    #[error("a measurement or digest is not lowercase hex of the right length")]
+    Hex,
+    #[error("the revocation list does not decode")]
+    Revocations,
+    #[error("the bytes are not the canonical spelling of the snapshot")]
+    NotCanonical,
+}
+
+/// Names an attestation policy inside one snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PolicyId(u16);
+
+impl PolicyId {
+    pub const fn new(id: u16) -> Self {
+        Self(id)
+    }
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// An `https://` URL a router can connect to: a host of letters, digits, `-` and `.` (no empty
+/// label), an optional port 1-65535, an optional path; no userinfo, query or fragment; ASCII, at
+/// most [`ENDPOINT_BYTES_MAX`] bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Endpoint(String);
+
+impl Endpoint {
+    pub fn new(url: &str) -> Result<Self, SnapshotError> {
+        if url.len() > ENDPOINT_BYTES_MAX || !url.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(SnapshotError::Endpoint);
+        }
+        let rest = url.strip_prefix("https://").ok_or(SnapshotError::Endpoint)?;
+        if rest.contains(['?', '#', '@']) {
+            return Err(SnapshotError::Endpoint);
+        }
+        let authority = rest.split('/').next().unwrap_or("");
+        // Labels of letters, digits and `-`, joined by single dots.
+        let host_ok = |host: &str| {
+            !host.is_empty()
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        };
+        // A decimal port, 1-65535, no sign and no leading zero.
+        let port_ok = |port: &str| {
+            // Digits only: `u16::from_str` would take a leading `+` (Codex pass 4).
+            !port.starts_with('0')
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p > 0)
+        };
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        if !host_ok(host) || !port.is_none_or(port_ok) {
+            return Err(SnapshotError::Endpoint);
+        }
+        debug_assert!(url.len() <= ENDPOINT_BYTES_MAX && url.starts_with("https://"));
+        Ok(Self(url.to_owned()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A proxy routers may send to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyEntry {
+    Miner {
+        hotkey: Hotkey,
+        uid: Uid,
+        coldkey: Coldkey,
+        endpoint: Endpoint,
+        policy: PolicyId,
+    },
+    /// Our own keys (P3 Q1): paid nothing, serves promo and the fallback.
+    House {
+        endpoint: Endpoint,
+        policy: PolicyId,
+    },
+}
+
+impl ProxyEntry {
+    pub const fn policy(&self) -> PolicyId {
+        match self {
+            Self::Miner { policy, .. } | Self::House { policy, .. } => *policy,
+        }
+    }
+    pub const fn endpoint(&self) -> &Endpoint {
+        match self {
+            Self::Miner { endpoint, .. } | Self::House { endpoint, .. } => endpoint,
+        }
+    }
+    pub const fn key(&self) -> ProxyKey {
+        match self {
+            Self::Miner { hotkey, .. } => ProxyKey::Miner(*hotkey),
+            Self::House { .. } => ProxyKey::House,
+        }
+    }
+}
+
+/// Which proxy an exclusion or speed factor is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProxyKey {
+    Miner(Hotkey),
+    House,
+}
+
+/// What a proxy's attestation must show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    pub id: PolicyId,
+    /// The local-loop policy: simulator measurements. Only dev routers accept it (C13).
+    pub dev: bool,
+    pub os: Vec<OsMeasurements>,
+    pub images: Vec<[u8; 32]>,
+    pub accept_out_of_date_for_secs: u32,
+    pub reattest_every_secs: u32,
+}
+
+/// A provider we allow for a model in one serving mode, with the limits routing needs (O13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhitelistRow {
+    pub provider: Provider,
+    pub model: Model,
+    pub mode: ServingMode,
+    /// Largest request body the provider takes, in bytes.
+    pub body_limit_bytes: u32,
+    /// Smallest output limit the provider honours (Surplus raises anything below 16 to 16).
+    pub output_floor: u32,
+}
+
+/// A slot taken out by canaries (P5): no new traffic to this provider on this proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exclusion {
+    pub proxy: ProxyKey,
+    pub provider: Provider,
+}
+
+/// A rate card and what each provider costs us, for the house's on-us figure (X7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateEntry {
+    pub card: RateCard,
+    /// Sorted by provider, one row each.
+    pub provider_costs: Vec<(Provider, Rate<MinerSide>)>,
+}
+
+/// A group's share of conversations is capacity times this (R2). Coarse on purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SpeedStep {
+    #[serde(rename = "0.5")]
+    Half,
+    #[serde(rename = "0.75")]
+    ThreeQuarters,
+    #[serde(rename = "1.0")]
+    One,
+    #[serde(rename = "1.25")]
+    OneAndQuarter,
+    #[serde(rename = "1.5")]
+    OneAndHalf,
+}
+
+impl SpeedStep {
+    /// The factor in thousandths.
+    pub const fn permille(self) -> u32 {
+        match self {
+            Self::Half => 500,
+            Self::ThreeQuarters => 750,
+            Self::One => 1_000,
+            Self::OneAndQuarter => 1_250,
+            Self::OneAndHalf => 1_500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeedFactor {
+    pub hotkey: Hotkey,
+    pub provider: Provider,
+    pub step: SpeedStep,
+}
+
+/// A checked snapshot. Fields are read-only; [`Snapshot::new`] and [`Snapshot::parse`] are the only
+/// ways to get one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    version: u64,
+    issued_at: UnixSecs,
+    proxies: Vec<ProxyEntry>,
+    policies: Vec<Policy>,
+    whitelist: Vec<WhitelistRow>,
+    excluded: Vec<Exclusion>,
+    rates: Vec<RateEntry>,
+    speed: Vec<SpeedFactor>,
+    revocations: SignedRevocations,
+}
+
+/// The parts of a snapshot, in any order: [`Snapshot::new`] sorts and checks them.
+#[derive(Debug, Clone)]
+pub struct SnapshotParts {
+    pub version: u64,
+    pub issued_at: UnixSecs,
+    pub proxies: Vec<ProxyEntry>,
+    pub policies: Vec<Policy>,
+    pub whitelist: Vec<WhitelistRow>,
+    pub excluded: Vec<Exclusion>,
+    pub rates: Vec<RateEntry>,
+    pub speed: Vec<SpeedFactor>,
+    pub revocations: SignedRevocations,
+}
+
+impl Snapshot {
+    /// Sorts every list into canonical order, then checks it.
+    pub fn new(mut p: SnapshotParts) -> Result<Self, SnapshotError> {
+        p.proxies.sort_by_key(proxy_sort_key);
+        p.policies.sort_by_key(|policy| policy.id);
+        p.whitelist.sort_by_key(whitelist_key);
+        p.excluded.sort_by_key(exclusion_key);
+        p.rates.sort_by_key(|r| (r.card.model().code(), r.card.version()));
+        p.rates.iter_mut().for_each(|r| r.provider_costs.sort_by_key(|(p, _)| p.code()));
+        p.speed.sort_by_key(|s| (*s.hotkey.public_key(), s.provider.code()));
+        p.policies.iter_mut().for_each(|policy| policy.images.sort_unstable());
+        let snapshot = Self {
+            version: p.version,
+            issued_at: p.issued_at,
+            proxies: p.proxies,
+            policies: p.policies,
+            whitelist: p.whitelist,
+            excluded: p.excluded,
+            rates: p.rates,
+            speed: p.speed,
+            revocations: p.revocations,
+        };
+        snapshot.check()?;
+        debug_assert_eq!(snapshot.check_order(), Ok(()), "sorted by construction");
+        Ok(snapshot)
+    }
+
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+    pub const fn issued_at(&self) -> UnixSecs {
+        self.issued_at
+    }
+    pub fn proxies(&self) -> &[ProxyEntry] {
+        &self.proxies
+    }
+    pub fn policies(&self) -> &[Policy] {
+        &self.policies
+    }
+    pub fn whitelist(&self) -> &[WhitelistRow] {
+        &self.whitelist
+    }
+    pub fn excluded(&self) -> &[Exclusion] {
+        &self.excluded
+    }
+    pub fn rates(&self) -> &[RateEntry] {
+        &self.rates
+    }
+    pub fn speed(&self) -> &[SpeedFactor] {
+        &self.speed
+    }
+    pub const fn revocations(&self) -> &SignedRevocations {
+        &self.revocations
+    }
+    pub fn policy(&self, id: PolicyId) -> Option<&Policy> {
+        debug_assert!(strictly_sorted(&self.policies, |p| p.id), "search needs order");
+        self.policies.binary_search_by_key(&id, |p| p.id).ok().and_then(|i| self.policies.get(i))
+    }
+    pub fn is_excluded(&self, proxy: ProxyKey, provider: Provider) -> bool {
+        let key = exclusion_key(&Exclusion { proxy, provider });
+        debug_assert!(strictly_sorted(&self.excluded, exclusion_key), "search needs order");
+        self.excluded.binary_search_by_key(&key, exclusion_key).is_ok()
+    }
+
+    /// The bytes control signs.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let bytes = serde_json::to_vec(&wire::Doc::from(self)).unwrap_or_default();
+        debug_assert!(!bytes.is_empty(), "a checked snapshot always serialises");
+        bytes
+    }
+
+    /// Strict: unknown fields, out-of-order or duplicate list entries, broken limits and any
+    /// non-canonical spelling are refused.
+    pub fn parse(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        if bytes.len() > SNAPSHOT_BYTES_MAX {
+            return Err(SnapshotError::TooLarge);
+        }
+        let doc: wire::Doc = serde_json::from_slice(bytes).map_err(|_| SnapshotError::Malformed)?;
+        let snapshot = doc.into_snapshot()?;
+        snapshot.check()?;
+        if snapshot.to_bytes() != bytes {
+            return Err(SnapshotError::NotCanonical);
+        }
+        debug_assert!(bytes.len() <= SNAPSHOT_BYTES_MAX);
+        Ok(snapshot)
+    }
+
+    fn check(&self) -> Result<(), SnapshotError> {
+        let limits = [
+            (self.proxies.len(), PROXIES_MAX),
+            (self.policies.len(), POLICIES_MAX),
+            (self.whitelist.len(), WHITELIST_MAX),
+            (self.excluded.len(), EXCLUDED_MAX),
+            (self.rates.len(), RATE_CARDS_MAX),
+            (self.speed.len(), SPEED_MAX),
+        ];
+        if limits.iter().any(|(len, max)| len > max) {
+            return Err(SnapshotError::TooMany);
+        }
+        if self
+            .policies
+            .iter()
+            .any(|p| p.os.len() > POLICY_OS_MAX || p.images.len() > POLICY_IMAGES_MAX)
+        {
+            return Err(SnapshotError::TooMany);
+        }
+        if self.whitelist.iter().any(|w| w.body_limit_bytes == 0 || w.output_floor == 0) {
+            return Err(SnapshotError::Whitelist);
+        }
+        // Order first: the policy lookup below is a binary search that assumes it.
+        self.check_order()?;
+        if self.proxies.iter().any(|p| self.policy(p.policy()).is_none()) {
+            return Err(SnapshotError::UnknownPolicy);
+        }
+        Ok(())
+    }
+
+    fn check_order(&self) -> Result<(), SnapshotError> {
+        let sorted = strictly_sorted(&self.proxies, proxy_sort_key)
+            && unique(self.proxies.iter().map(|p| p.endpoint().as_str()))
+            && unique(self.proxies.iter().filter_map(|p| match p {
+                ProxyEntry::Miner { hotkey, .. } => Some(*hotkey.public_key()),
+                ProxyEntry::House { .. } => None,
+            }))
+            && strictly_sorted(&self.policies, |p| p.id)
+            && self.policies.iter().all(|p| strictly_sorted(&p.images, |i| *i))
+            && strictly_sorted(&self.whitelist, whitelist_key)
+            && strictly_sorted(&self.excluded, exclusion_key)
+            && strictly_sorted(&self.rates, |r| (r.card.model().code(), r.card.version()))
+            && self.rates.iter().all(|r| strictly_sorted(&r.provider_costs, |(p, _)| p.code()))
+            && strictly_sorted(&self.speed, |s| (*s.hotkey.public_key(), s.provider.code()));
+        debug_assert!(!sorted || self.proxies.len() <= PROXIES_MAX, "limits are checked first");
+        if sorted { Ok(()) } else { Err(SnapshotError::Order) }
+    }
+}
+
+fn proxy_sort_key(p: &ProxyEntry) -> (u8, u16, Endpoint) {
+    match p {
+        ProxyEntry::Miner { uid, endpoint, .. } => (0, uid.get(), endpoint.clone()),
+        ProxyEntry::House { endpoint, .. } => (1, 0, endpoint.clone()),
+    }
+}
+
+fn whitelist_key(w: &WhitelistRow) -> (u8, u8, u8) {
+    let mode = match w.mode {
+        ServingMode::ThinkingOff => 1,
+    };
+    (w.provider.code(), w.model.code(), mode)
+}
+
+fn exclusion_key(e: &Exclusion) -> ([u8; 33], u8) {
+    let mut key = [0u8; 33];
+    if let ProxyKey::Miner(hotkey) = e.proxy {
+        key[0] = 1;
+        key[1..].copy_from_slice(hotkey.public_key());
+    }
+    debug_assert_eq!(key[0] == 1, matches!(e.proxy, ProxyKey::Miner(_)), "the house sorts first");
+    (key, e.provider.code())
+}
+
+fn strictly_sorted<T, K: Ord>(items: &[T], key: impl Fn(&T) -> K) -> bool {
+    items.windows(2).all(|pair| match pair {
+        [a, b] => key(a) < key(b),
+        _ => true,
+    })
+}
+
+fn unique<K: Ord>(keys: impl Iterator<Item = K>) -> bool {
+    let mut all: Vec<K> = keys.collect();
+    let before = all.len();
+    debug_assert!(before <= PROXIES_MAX, "only proxy keys are checked this way, after the limits");
+    all.sort_unstable();
+    all.dedup();
+    all.len() == before
+}
+
+/// The JSON shape. Private: the only way in or out is through [`Snapshot`]'s checks.
+mod wire {
+    use serde::{Deserialize, Serialize};
+
+    use super::{
+        Endpoint, Exclusion, Policy, PolicyId, ProxyEntry, ProxyKey, RateEntry, Snapshot,
+        SnapshotError, SpeedFactor, SpeedStep, WhitelistRow,
+    };
+    use crate::attest::{Measurement, OsMeasurements};
+    use crate::ids::{Coldkey, Hotkey, Provider, Uid, UnixSecs};
+    use crate::trust::{RevocationList, SignedRevocations};
+    use crate::units::{MinerSide, Rate, RateCard};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Doc {
+        version: u64,
+        issued_at: UnixSecs,
+        proxies: Vec<Proxy>,
+        policies: Vec<PolicyDoc>,
+        whitelist: Vec<WhitelistRow>,
+        excluded: Vec<Excluded>,
+        rates: Vec<Rates>,
+        speed: Vec<Speed>,
+        revocations: Revocations,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields, tag = "kind", rename_all = "lowercase")]
+    enum Proxy {
+        Miner { hotkey: Hotkey, uid: Uid, coldkey: Coldkey, endpoint: String, policy: PolicyId },
+        House { endpoint: String, policy: PolicyId },
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PolicyDoc {
+        id: PolicyId,
+        dev: bool,
+        /// Each entry is MRTD, RTMR0, RTMR1, RTMR2 as lowercase hex.
+        os: Vec<[String; 4]>,
+        images: Vec<String>,
+        accept_out_of_date_for_secs: u32,
+        reattest_every_secs: u32,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Excluded {
+        /// A hotkey, or absent for the house.
+        hotkey: Option<Hotkey>,
+        provider: Provider,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rates {
+        card: RateCard,
+        provider_costs: Vec<Cost>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Cost {
+        provider: Provider,
+        cost: Rate<MinerSide>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Speed {
+        hotkey: Hotkey,
+        provider: Provider,
+        step: SpeedStep,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Revocations {
+        /// [`RevocationList::to_bytes`] as lowercase hex.
+        list: String,
+        signature: String,
+    }
+
+    impl From<&Snapshot> for Doc {
+        fn from(s: &Snapshot) -> Self {
+            Self {
+                version: s.version,
+                issued_at: s.issued_at,
+                proxies: s.proxies.iter().map(proxy_doc).collect(),
+                policies: s.policies.iter().map(policy_doc).collect(),
+                whitelist: s.whitelist.clone(),
+                excluded: s
+                    .excluded
+                    .iter()
+                    .map(|e| Excluded {
+                        hotkey: match e.proxy {
+                            ProxyKey::Miner(hotkey) => Some(hotkey),
+                            ProxyKey::House => None,
+                        },
+                        provider: e.provider,
+                    })
+                    .collect(),
+                rates: s
+                    .rates
+                    .iter()
+                    .map(|r| Rates {
+                        card: r.card,
+                        provider_costs: r
+                            .provider_costs
+                            .iter()
+                            .map(|&(provider, cost)| Cost { provider, cost })
+                            .collect(),
+                    })
+                    .collect(),
+                speed: s
+                    .speed
+                    .iter()
+                    .map(|f| Speed { hotkey: f.hotkey, provider: f.provider, step: f.step })
+                    .collect(),
+                revocations: Revocations {
+                    list: hex(&s.revocations.list.to_bytes()),
+                    signature: hex(&s.revocations.signature),
+                },
+            }
+        }
+    }
+
+    fn proxy_doc(p: &ProxyEntry) -> Proxy {
+        match p {
+            ProxyEntry::Miner { hotkey, uid, coldkey, endpoint, policy } => Proxy::Miner {
+                hotkey: *hotkey,
+                uid: *uid,
+                coldkey: *coldkey,
+                endpoint: endpoint.as_str().to_owned(),
+                policy: *policy,
+            },
+            ProxyEntry::House { endpoint, policy } => {
+                Proxy::House { endpoint: endpoint.as_str().to_owned(), policy: *policy }
+            }
+        }
+    }
+
+    fn policy_doc(p: &Policy) -> PolicyDoc {
+        PolicyDoc {
+            id: p.id,
+            dev: p.dev,
+            os: p
+                .os
+                .iter()
+                .map(|o| [o.mrtd, o.rtmr0, o.rtmr1, o.rtmr2].map(|m| hex(&m.0)))
+                .collect(),
+            images: p.images.iter().map(|i| hex(i)).collect(),
+            accept_out_of_date_for_secs: p.accept_out_of_date_for_secs,
+            reattest_every_secs: p.reattest_every_secs,
+        }
+    }
+
+    impl Doc {
+        pub(super) fn into_snapshot(self) -> Result<Snapshot, SnapshotError> {
+            let proxies = self
+                .proxies
+                .into_iter()
+                .map(|p| match p {
+                    Proxy::Miner { hotkey, uid, coldkey, endpoint, policy } => {
+                        Ok(ProxyEntry::Miner {
+                            hotkey,
+                            uid,
+                            coldkey,
+                            endpoint: Endpoint::new(&endpoint)?,
+                            policy,
+                        })
+                    }
+                    Proxy::House { endpoint, policy } => {
+                        Ok(ProxyEntry::House { endpoint: Endpoint::new(&endpoint)?, policy })
+                    }
+                })
+                .collect::<Result<_, SnapshotError>>()?;
+            let policies = self.policies.into_iter().map(policy_from).collect::<Result<_, _>>()?;
+            let list = RevocationList::from_bytes(&unhex_vec(&self.revocations.list)?)
+                .map_err(|_| SnapshotError::Revocations)?;
+            Ok(Snapshot {
+                version: self.version,
+                issued_at: self.issued_at,
+                proxies,
+                policies,
+                whitelist: self.whitelist,
+                excluded: self
+                    .excluded
+                    .into_iter()
+                    .map(|e| Exclusion {
+                        proxy: e.hotkey.map_or(ProxyKey::House, ProxyKey::Miner),
+                        provider: e.provider,
+                    })
+                    .collect(),
+                rates: self
+                    .rates
+                    .into_iter()
+                    .map(|r| RateEntry {
+                        card: r.card,
+                        provider_costs: r
+                            .provider_costs
+                            .into_iter()
+                            .map(|c| (c.provider, c.cost))
+                            .collect(),
+                    })
+                    .collect(),
+                speed: self
+                    .speed
+                    .into_iter()
+                    .map(|s| SpeedFactor { hotkey: s.hotkey, provider: s.provider, step: s.step })
+                    .collect(),
+                revocations: SignedRevocations {
+                    list,
+                    signature: unhex(&self.revocations.signature)?,
+                },
+            })
+        }
+    }
+
+    fn policy_from(p: PolicyDoc) -> Result<Policy, SnapshotError> {
+        let m = |s: &String| unhex::<48>(s).map(Measurement);
+        let os = p
+            .os
+            .iter()
+            .map(|[mrtd, r0, r1, r2]| {
+                Ok(OsMeasurements { mrtd: m(mrtd)?, rtmr0: m(r0)?, rtmr1: m(r1)?, rtmr2: m(r2)? })
+            })
+            .collect::<Result<_, SnapshotError>>()?;
+        let images = p.images.iter().map(|i| unhex::<32>(i)).collect::<Result<_, _>>()?;
+        Ok(Policy {
+            id: p.id,
+            dev: p.dev,
+            os,
+            images,
+            accept_out_of_date_for_secs: p.accept_out_of_date_for_secs,
+            reattest_every_secs: p.reattest_every_secs,
+        })
+    }
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    fn hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+        for &b in bytes {
+            for n in [b >> 4, b & 0x0f] {
+                out.push(char::from(HEX.get(usize::from(n)).copied().unwrap_or(b'0')));
+            }
+        }
+        out
+    }
+
+    fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
+            b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
+            _ => None,
+        }
+    }
+
+    fn unhex_vec(s: &str) -> Result<Vec<u8>, SnapshotError> {
+        let b = s.as_bytes();
+        if !b.len().is_multiple_of(2) {
+            return Err(SnapshotError::Hex);
+        }
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[hi, lo]| Some((nibble(hi)? << 4) | nibble(lo)?))
+            .collect::<Option<Vec<u8>>>()
+            .ok_or(SnapshotError::Hex)
+    }
+
+    fn unhex<const N: usize>(s: &str) -> Result<[u8; N], SnapshotError> {
+        unhex_vec(s)?.try_into().map_err(|_| SnapshotError::Hex)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attest::Measurement;
+    use crate::ids::RateVersion;
+    use crate::trust::RevocationList;
+    use crate::units::PerToken;
+
+    fn hotkey(b: u8) -> Hotkey {
+        Hotkey::from_public_key([b; 32])
+    }
+
+    fn parts() -> SnapshotParts {
+        let m = Measurement([7; 48]);
+        let card = RateCard::new(
+            RateVersion::new(1),
+            Model::DeepSeekV41Flash,
+            Rate::new(PerToken { prompt: 3, cached: 1, completion: 12 }).unwrap(),
+            Rate::new(PerToken { prompt: 2, cached: 1, completion: 10 }).unwrap(),
+        )
+        .unwrap();
+        let cost = Rate::new(PerToken { prompt: 1, cached: 1, completion: 5 }).unwrap();
+        SnapshotParts {
+            version: 9,
+            issued_at: UnixSecs::new(1_764_000_000),
+            proxies: vec![
+                ProxyEntry::House {
+                    endpoint: Endpoint::new("https://house.local:8443").unwrap(),
+                    policy: PolicyId::new(1),
+                },
+                ProxyEntry::Miner {
+                    hotkey: hotkey(2),
+                    uid: Uid::new(7),
+                    coldkey: Coldkey::from_public_key([3; 32]),
+                    endpoint: Endpoint::new("https://m1.local:8443").unwrap(),
+                    policy: PolicyId::new(1),
+                },
+            ],
+            policies: vec![Policy {
+                id: PolicyId::new(1),
+                dev: true,
+                os: vec![OsMeasurements { mrtd: m, rtmr0: m, rtmr1: m, rtmr2: m }],
+                images: vec![[5; 32], [4; 32]],
+                accept_out_of_date_for_secs: 0,
+                reattest_every_secs: 300,
+            }],
+            whitelist: vec![WhitelistRow {
+                provider: Provider::Surplus,
+                model: Model::DeepSeekV41Flash,
+                mode: ServingMode::ThinkingOff,
+                body_limit_bytes: 10_000_000,
+                output_floor: 16,
+            }],
+            excluded: vec![
+                Exclusion { proxy: ProxyKey::Miner(hotkey(2)), provider: Provider::Surplus },
+                Exclusion { proxy: ProxyKey::House, provider: Provider::DeepInfra },
+            ],
+            rates: vec![RateEntry {
+                card,
+                provider_costs: vec![(Provider::Surplus, cost), (Provider::DeepInfra, cost)],
+            }],
+            speed: vec![SpeedFactor {
+                hotkey: hotkey(2),
+                provider: Provider::Surplus,
+                step: SpeedStep::OneAndQuarter,
+            }],
+            revocations: SignedRevocations {
+                list: RevocationList::new(3, vec![[8; 32]]).unwrap(),
+                signature: [6; 64],
+            },
+        }
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_through_its_one_spelling() {
+        let s = Snapshot::new(parts()).unwrap();
+        let bytes = s.to_bytes();
+        assert_eq!(Snapshot::parse(&bytes), Ok(s.clone()));
+        assert!(s.is_excluded(ProxyKey::House, Provider::DeepInfra));
+        assert!(!s.is_excluded(ProxyKey::House, Provider::Surplus));
+        assert_eq!(
+            s.policy(PolicyId::new(1)).map(|p| p.images.clone()),
+            Some(vec![[4; 32], [5; 32]])
+        );
+    }
+
+    #[test]
+    fn other_spellings_are_refused() {
+        let bytes = Snapshot::new(parts()).unwrap().to_bytes();
+        let text = String::from_utf8(bytes).unwrap();
+        let spaced = text.replacen(',', ", ", 1);
+        assert_eq!(Snapshot::parse(spaced.as_bytes()), Err(SnapshotError::NotCanonical));
+        let extra = text.replacen('{', "{\"extra\":1,", 1);
+        assert_eq!(Snapshot::parse(extra.as_bytes()), Err(SnapshotError::Malformed));
+    }
+
+    #[test]
+    fn broken_snapshots_are_refused() {
+        let mut p = parts();
+        p.proxies.push(p.proxies[1].clone());
+        assert_eq!(Snapshot::new(p).unwrap_err(), SnapshotError::Order);
+        let mut p = parts();
+        p.whitelist[0].body_limit_bytes = 0;
+        assert_eq!(Snapshot::new(p).unwrap_err(), SnapshotError::Whitelist);
+        let mut p = parts();
+        p.proxies[0] = ProxyEntry::House {
+            endpoint: Endpoint::new("https://x.local").unwrap(),
+            policy: PolicyId::new(2),
+        };
+        assert_eq!(Snapshot::new(p).unwrap_err(), SnapshotError::UnknownPolicy);
+        // Unsorted or repeated policies with proxies present: refused as out of order, never
+        // looked up (the lookup assumes the order).
+        let mut p = parts();
+        p.policies.push(p.policies[0].clone());
+        assert_eq!(Snapshot::new(p).unwrap_err(), SnapshotError::Order);
+        let mut p = parts();
+        p.policies.reverse();
+        if p.policies.len() > 1 {
+            assert_eq!(Snapshot::new(p).unwrap_err(), SnapshotError::Order);
+        }
+        assert_eq!(Endpoint::new("http://plain.local"), Err(SnapshotError::Endpoint));
+        assert_eq!(Endpoint::new("https://user@host"), Err(SnapshotError::Endpoint));
+        assert_eq!(Endpoint::new("https://a b"), Err(SnapshotError::Endpoint));
+        // A usable authority: a host, and a port if any (Codex pass 3).
+        for bad in [
+            "https://?x",
+            "https://host:bad",
+            "https://host:+443",
+            "https://host:0",
+            "https://host:65536",
+            "https://host:",
+            "https://:443",
+            "https://a..b",
+            "https://host/p?q=1",
+            "https://host#f",
+            "https://",
+        ] {
+            assert_eq!(Endpoint::new(bad), Err(SnapshotError::Endpoint), "{bad}");
+        }
+        for good in ["https://h", "https://m1.local:8443", "https://10.0.0.1:443/v1"] {
+            assert!(Endpoint::new(good).is_ok(), "{good}");
+        }
+    }
+}

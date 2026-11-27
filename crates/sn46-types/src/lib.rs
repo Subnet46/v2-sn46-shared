@@ -58,5 +58,7 @@ pub mod record;
 pub mod registry;
 pub mod request;
 pub mod routing;
+pub mod snapshot;
+pub mod trust;
 pub mod units;
 pub mod upstream;
