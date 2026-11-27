@@ -246,9 +246,21 @@ dependencies = [
  "bytes",
  "libfuzzer-sys",
  "serde_json",
+ "sn46-hop",
  "sn46-log",
  "sn46-types",
  "xxhash-rust",
+]
+
+[[package]]
+name = "sn46-hop"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "memchr",
+ "simdutf8",
+ "sn46-types",
+ "thiserror",
 ]
 
 [[package]]

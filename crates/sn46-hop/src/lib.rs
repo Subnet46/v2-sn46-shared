@@ -6,11 +6,15 @@
 //! - [`classify`]: what one event means (token, terminal, error, done), its usage counts, the
 //!   provider's model id and the text lengths, in one strict pass.
 //! - [`tap`]: the per-stream totals and the router's reader of a hop stream.
+//! - [`replay`] and [`accept`]: the proxy's memory of envelopes already used, and which envelopes
+//!   it accepts. Fixed memory allocated once, every operation bounded, full means refuse.
 //!
 //! Every corner case of the first two, the rule chosen for it and the test that pins it are in
 //! `campaigns/v2-prototype-20261126/corner-cases-wire.md`.
 #![forbid(unsafe_code)]
 
+pub mod accept;
 pub mod classify;
+pub mod replay;
 pub mod sse;
 pub mod tap;

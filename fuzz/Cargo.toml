@@ -15,6 +15,7 @@ arbitrary = { version = "1", features = ["derive"] }
 bytes = "1"
 libfuzzer-sys = "0.4"
 serde_json = "1"
+sn46-hop = { path = "../crates/sn46-hop" }
 sn46-log = { path = "../crates/sn46-log" }
 sn46-types = { path = "../crates/sn46-types" }
 # The spool record's checksum, to patch it in.
@@ -96,5 +97,11 @@ doc = false
 [[bin]]
 name = "summary_canonical"
 path = "fuzz_targets/summary_canonical.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "replay_model"
+path = "fuzz_targets/replay_model.rs"
 test = false
 doc = false
