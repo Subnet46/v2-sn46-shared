@@ -322,7 +322,7 @@ fn good(envelope: &Envelope) -> Checked<'_> {
 }
 
 fn acceptor(boot: u8) -> Acceptor {
-    Acceptor::new(identity(boot), cache(64))
+    Acceptor::new(identity(boot), Some(Payee::Uid(Uid::new(1))), [0; 32], cache(64))
 }
 
 #[test]
@@ -343,8 +343,7 @@ fn the_same_attempt_with_another_body_hash_is_refused() {
 #[test]
 fn the_checks_run_in_the_documented_order() {
     let mut a = acceptor(1);
-    let wrong_everything =
-        Envelope { destination: identity(2), limit_tokens: 0, ..envelope(1, 1, NOW - 5) };
+    let wrong_everything = Envelope { destination: identity(2), ..envelope(1, 1, NOW - 5) };
     let other = [0; 32];
     let mut checked =
         Checked { envelope: &wrong_everything, signature_valid: false, body_sha256: &other };
@@ -354,10 +353,7 @@ fn the_checks_run_in_the_documented_order() {
     let here = Envelope { destination: identity(1), ..wrong_everything };
     checked.envelope = &here;
     assert_eq!(a.accept(checked, at(NOW)), Err(Refusal::Expired));
-    let in_time = Envelope { expires_at: UnixSecs::new(NOW + 30), ..here };
-    checked.envelope = &in_time;
-    assert_eq!(a.accept(checked, at(NOW)), Err(Refusal::Limit));
-    let limited = Envelope { limit_tokens: 1, ..in_time };
+    let limited = Envelope { expires_at: UnixSecs::new(NOW + 30), ..here };
     checked.envelope = &limited;
     assert_eq!(a.accept(checked, at(NOW)), Err(Refusal::Body));
     assert_eq!(a.cache().live(), 0, "nothing refused was remembered");
@@ -420,33 +416,46 @@ fn a_slow_clock_keeps_entries_longer_never_shorter() {
 }
 
 #[test]
-fn an_impossible_output_limit_is_refused() {
-    let mut a = acceptor(1);
+fn an_impossible_output_limit_never_reaches_the_acceptor() {
+    // `Envelope::from_bytes` refuses such a record, and the acceptor only takes decoded ones
+    // (`accept_arrival`); its own check is the debug assertion of the pair. The wire bytes are
+    // built by hand: `to_bytes` on an impossible envelope fails its own pair check.
     for limit_tokens in [0, 65_537, u32::MAX] {
-        // `Envelope::from_bytes` now refuses such a record itself (the gap was closed in
-        // `sn46-types`), so the wire bytes are built by hand: `to_bytes` on an impossible
-        // envelope fails its own pair check.
         let mut bytes = envelope(1, 1, NOW + 30).to_bytes();
         bytes[8..12].copy_from_slice(&limit_tokens.to_be_bytes());
         assert_eq!(Envelope::from_bytes(&bytes), Err(EnvelopeError::Malformed));
-        // The acceptor keeps its own check as the second half of the pair, for a value built in
-        // memory.
-        let e = Envelope { limit_tokens, ..envelope(1, 1, NOW + 30) };
-        assert_eq!(a.accept(good(&e), at(NOW)), Err(Refusal::Limit));
     }
+    let mut a = acceptor(1);
     let e = Envelope { limit_tokens: 65_536, ..envelope(1, 1, NOW + 30) };
     assert_eq!(a.accept(good(&e), at(NOW)), Ok(()));
 }
 
 #[test]
 fn the_cap_reaches_the_router_as_cache_full() {
-    let mut a = Acceptor::new(identity(1), cache(1));
+    let mut a = Acceptor::new(identity(1), Some(Payee::Uid(Uid::new(1))), [0; 32], cache(1));
     for id in 0..11 {
         assert_eq!(a.accept(good(&envelope(id, 1, NOW + 30)), at(NOW)), Ok(()));
     }
     let refused = a.accept(good(&envelope(99, 1, NOW + 30)), at(NOW)).unwrap_err();
     assert_eq!(refused, Refusal::CacheFull(Full::Cap));
     assert_eq!(refused.as_envelope_error(), EnvelopeError::CacheFull);
-    assert_eq!(Refusal::TooFarAhead.as_envelope_error(), EnvelopeError::Expired);
-    assert_eq!(Refusal::Limit.as_envelope_error(), EnvelopeError::Malformed);
+    assert_eq!(Refusal::TooFarAhead.as_envelope_error(), EnvelopeError::LifetimeTooLong);
+}
+
+#[test]
+fn an_envelope_for_another_payee_or_before_the_payee_is_known_is_refused() {
+    let mut a = acceptor(1);
+    let theirs = Envelope { payee: Payee::Uid(Uid::new(2)), ..envelope(1, 1, NOW + 30) };
+    assert_eq!(a.accept(good(&theirs), at(NOW)), Err(Refusal::Payee));
+    let house = Envelope { payee: Payee::House, ..envelope(1, 1, NOW + 30) };
+    assert_eq!(a.accept(good(&house), at(NOW)), Err(Refusal::Payee));
+    let mut unknown = Acceptor::new(identity(1), None, [0; 32], cache(64));
+    assert_eq!(unknown.accept(good(&envelope(1, 1, NOW + 30)), at(NOW)), Err(Refusal::Payee));
+    unknown.set_payee(Payee::Uid(Uid::new(1)));
+    assert_eq!(unknown.accept(good(&envelope(1, 1, NOW + 30)), at(NOW)), Ok(()));
+    // The payee is judged after the destination and before the expiry.
+    let both = Envelope { destination: identity(9), ..theirs };
+    assert_eq!(a.accept(good(&both), at(NOW)), Err(Refusal::Destination));
+    let late = Envelope { expires_at: UnixSecs::new(NOW - 1), ..theirs };
+    assert_eq!(a.accept(good(&late), at(NOW)), Err(Refusal::Payee));
 }

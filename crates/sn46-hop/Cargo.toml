@@ -25,5 +25,7 @@ sn46-types = { path = "../sn46-types" }
 thiserror = "2"
 
 [dev-dependencies]
+# Itself with `dev`: the integration tests drive the test-only accept path and the trust kit.
+sn46-hop = { path = ".", features = ["dev"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

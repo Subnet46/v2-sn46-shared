@@ -119,7 +119,8 @@ impl World {
         self.generation = self.generation.wrapping_add(1);
         let cache = self.fresh_cache();
         self.reference = Reference::new(cache.cap() as usize, self.lifetime_max);
-        self.acceptor = Acceptor::new(identity(self.generation), cache);
+        self.acceptor =
+            Acceptor::new(identity(self.generation), Some(Payee::Uid(Uid::new(1))), [0; 32], cache);
     }
 
     fn expiry(&self, ahead: u8) -> u32 {
@@ -175,11 +176,9 @@ impl World {
             request: RequestId::from_random(request),
             attempt: AttemptNo::from_wire(attempt).unwrap(),
             slot: SlotNo::new(1).unwrap(),
-            limit_tokens: match code & 0x60 {
-                0x20 => 0,
-                0x40 => 65_537,
-                _ => 64,
-            },
+            // An impossible limit never decodes (`Envelope::from_bytes`), so the acceptor never
+            // sees one.
+            limit_tokens: 64,
             stream: true,
             hedge: false,
             body_sha256: [7; 32],
@@ -205,8 +204,7 @@ impl World {
         assert!(cache.live() <= cache.cap(), "over the cap");
     }
 
-    /// The acceptance rule, written out again: signature, destination, expiry, limit, body,
-    /// replay.
+    /// The acceptance rule, written out again: signature, destination, expiry, body, replay.
     fn want(
         &mut self,
         envelope: &Envelope,
@@ -224,9 +222,6 @@ impl World {
             Some(Outcome::TooFarAhead) => return Err(Refusal::TooFarAhead),
             Some(_) => return Err(Refusal::Expired),
             None => {}
-        }
-        if envelope.limit_tokens == 0 || envelope.limit_tokens > 65_536 {
-            return Err(Refusal::Limit);
         }
         if body_differs {
             return Err(Refusal::Body);
@@ -284,7 +279,7 @@ pub fn run_replay_bytes(data: &[u8]) {
     .unwrap();
     let mut world = World {
         reference: Reference::new(cache.cap() as usize, lifetime_max),
-        acceptor: Acceptor::new(identity(0), cache),
+        acceptor: Acceptor::new(identity(0), Some(Payee::Uid(Uid::new(1))), [0; 32], cache),
         generation: 0,
         memory,
         lifetime_max,
