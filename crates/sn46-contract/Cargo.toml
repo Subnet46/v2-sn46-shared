@@ -1,0 +1,14 @@
+[package]
+name = "sn46-contract"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Test-only: a fake proxy and a fake router built from sn46-types and sn46-hop alone, exchanging hop bytes in memory, so a change to either side of the hop that breaks the contract fails here first."
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+sn46-hop = { path = "../sn46-hop", features = ["dev"] }
+sn46-log = { path = "../sn46-log" }
+sn46-types = { path = "../sn46-types" }
