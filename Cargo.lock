@@ -231,6 +231,7 @@ dependencies = [
  "blake2",
  "bs58",
  "bytes",
+ "memchr",
  "serde",
  "serde_json",
  "simdutf8",

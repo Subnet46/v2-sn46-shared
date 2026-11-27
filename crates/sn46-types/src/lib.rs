@@ -51,6 +51,7 @@ pub mod count;
 pub mod epoch;
 pub mod error;
 pub mod ids;
+pub mod json;
 pub mod money;
 pub mod outcome;
 pub mod record;
