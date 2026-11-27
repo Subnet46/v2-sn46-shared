@@ -6,6 +6,10 @@
 //! - [`classify`]: what one event means (token, terminal, error, done), its usage counts, the
 //!   provider's model id and the text lengths, in one strict pass.
 //! - [`tap`]: the per-stream totals and the router's reader of a hop stream.
+//! - [`crypto`]: SHA-256 and ed25519, from aws-lc-rs, the one crypto provider (ADR 0020).
+//! - [`signed`]: the signed snapshot as it travels, and the summary's hash and signature.
+//! - `kit` (tests and dev builds only): a throwaway root, issuer, delegations and a signed `house`
+//!   snapshot.
 //! - [`replay`] and [`accept`]: the proxy's memory of envelopes already used, and which envelopes
 //!   it accepts. Fixed memory allocated once, every operation bounded, full means refuse.
 //!
@@ -15,6 +19,10 @@
 
 pub mod accept;
 pub mod classify;
+pub mod crypto;
+#[cfg(any(test, feature = "dev"))]
+pub mod kit;
 pub mod replay;
+pub mod signed;
 pub mod sse;
 pub mod tap;

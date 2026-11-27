@@ -5,10 +5,16 @@ version.workspace = true
 publish.workspace = true
 description = "What both ends of the router-proxy hop agree on: the envelope check, the replay cache, SSE events, the hop comments and refusal bodies, and the one crypto provider."
 
+[features]
+# Dev builds only: the throwaway trust kit and the `sn46-devkeys` tool. Release builds refuse it.
+dev = ["sn46-types/dev"]
+
 [lints]
 workspace = true
 
 [dependencies]
+# The one crypto provider (ADR 0020): ed25519 and SHA-256.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 # Chunks arrive and leave as `Bytes`.
 bytes = "1"
 # Line ends and string ends are found with SIMD (experiment M: the splitter and the string scan).

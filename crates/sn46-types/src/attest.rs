@@ -354,7 +354,6 @@ pub trait EnvelopeSigner: Send + Sync {
     fn sign(&self, envelope: &[u8; ENVELOPE_LEN]) -> [u8; 64];
 }
 
-/// The proxy's side. `own` is the proxy's identity for this boot.
 /// An envelope as it arrives: its wire bytes and the signature over them.
 #[derive(Debug, Clone, Copy)]
 pub struct SignedEnvelope<'a> {
@@ -363,16 +362,14 @@ pub struct SignedEnvelope<'a> {
 }
 
 pub trait EnvelopeVerifier: Send + Sync {
-    /// Signature, destination, expiry, body hash and replay, in that order; fails closed. Run after
-    /// the body is read and before any provider call. `own` is the proxy's identity for this
-    /// boot.
-    fn verify(
+    /// Whether `signature` is `key`'s over the envelope's wire bytes. The rest of the checks, in
+    /// their order, are `sn46-hop`'s acceptor's; this is the one part that needs cryptography.
+    fn valid(
         &self,
-        signed: SignedEnvelope<'_>,
-        body: &[u8],
-        own: ProxyIdentity,
-        now: UnixSecs,
-    ) -> Result<Envelope, EnvelopeError>;
+        key: &crate::trust::PublicKey,
+        envelope: &[u8; ENVELOPE_LEN],
+        signature: &[u8; 64],
+    ) -> bool;
 }
 
 #[cfg(test)]
