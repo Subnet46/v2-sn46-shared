@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AttemptNo, Payee, Provider, RequestId, SlotId};
-use crate::money::{Hold, Settled};
+use crate::money::{HeldTerms, Settled};
 use crate::units::{Amount, CountSource, Tokens};
 
 /// Whose failure broke a stream after output had begun.
@@ -64,14 +64,14 @@ impl Served {
     }
 }
 
-/// Everything needed to close a served request, with the hold it closes inside it. Building one
-/// consumes the [`Hold`]; the wallet consumes the settlement. Written with
-/// the charge, the usage row and the miner's claim in ONE transaction (experiment D).
+/// Everything needed to close a served request, with the terms of the hold it closes. The wallet
+/// builds one by consuming its hold, and consumes it again when it settles. Written with the
+/// charge, the usage row and the miner's claim in ONE transaction (experiment D).
 ///
 /// A request that never produced output is not a settlement: its hold is released.
 #[derive(Debug)]
 pub struct Settlement {
-    hold: Hold,
+    terms: HeldTerms,
     attempt: AttemptFacts,
     served: Served,
 }
@@ -92,15 +92,17 @@ pub struct AttemptFacts {
 }
 
 impl Settlement {
-    pub fn new(hold: Hold, attempt: AttemptFacts, served: Served) -> Self {
+    /// Built by the wallet from the hold it consumes. A settlement for terms the wallet never held
+    /// is refused there as not its own (rule R3).
+    pub fn new(terms: HeldTerms, attempt: AttemptFacts, served: Served) -> Self {
         debug_assert_eq!(attempt.slot.is_none(), attempt.payee == Payee::House);
-        Self { hold, attempt, served }
+        Self { terms, attempt, served }
     }
-    pub const fn hold(&self) -> &Hold {
-        &self.hold
+    pub const fn terms(&self) -> &HeldTerms {
+        &self.terms
     }
     pub const fn request(&self) -> RequestId {
-        self.hold.request()
+        self.terms.request()
     }
     pub const fn attempt(&self) -> &AttemptFacts {
         &self.attempt
@@ -116,8 +118,8 @@ impl Settlement {
     /// numbers.
     pub fn compute(&self) -> Settled {
         let (tokens, _) = self.served.billed();
-        let rate = self.hold.rate();
-        let held = self.hold.amount();
+        let rate = self.terms.rate();
+        let held = self.terms.amount();
         let priced =
             if self.served.charges_customer() { rate.price().priced(tokens) } else { Amount::ZERO };
         let charged = priced.min(held);
@@ -196,7 +198,7 @@ mod tests {
     use crate::units::{PerToken, TokenCounts};
     use crate::units::{Rate, RateCard, Units};
 
-    fn hold(amount: u64, funding: Funding) -> Hold {
+    fn hold(amount: u64, funding: Funding) -> HeldTerms {
         let card = RateCard::new(
             RateVersion::new(1),
             Model::DeepSeekV41Flash,
@@ -204,7 +206,7 @@ mod tests {
             Rate::new(PerToken { prompt: 3_000, cached: 60, completion: 12_000 }).unwrap(),
         )
         .unwrap();
-        Hold::issued_by_wallet(
+        HeldTerms::new(
             RequestId::from_random(9),
             Caller { customer: CustomerId::new(1), key: KeyId::new(1) },
             Amount::new(Units::new(amount)),

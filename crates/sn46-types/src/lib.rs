@@ -5,8 +5,8 @@
 //! **Strong.** A value that exists is valid. Fields are private and constructors validate, so the
 //! checks happen once at the edge and never again. Things that must not be mixed up have different
 //! types: a hotkey is not a coldkey, a customer price is not a miner payout, a provider is one of a
-//! closed list. Things that must happen exactly once are values that get consumed: a
-//! [`money::Hold`] can only be settled or released, once.
+//! closed list. Things that must happen exactly once are values that get consumed:
+//! a hold (`sn46_wallet::book::Hold`) can only be settled or released, once.
 //!
 //! **Zero-copy where it is free.** Identifiers are small `Copy` values, never `String`. A request
 //! body is one [`bytes::Bytes`] from the socket to the proxy: the router reads the few fields it

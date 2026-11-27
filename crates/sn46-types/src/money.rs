@@ -37,13 +37,11 @@ impl Funding {
     }
 }
 
-/// Money set aside for one request. It is not `Clone` and has no public constructor for callers:
-/// the only way to get one is [`Wallets::hold`], and the only things to do with it are
-/// [`Wallets::settle`] (through a [`Settlement`]) or [`Wallets::release`]. Both take it by value,
-/// so a hold cannot be settled twice, settled and released, or settled without having been taken.
-#[must_use = "settle or release a hold, or the money stays locked until the sweeper runs"]
-#[derive(Debug)]
-pub struct Hold {
+/// The terms of money set aside for one request: who, how much, at which rate, from which pot.
+/// Plain data. The hold itself, which can be settled or released only once, is
+/// `sn46_wallet::book::Hold`, issued by the wallet alone (wallet T2, C17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldTerms {
     request: RequestId,
     caller: Caller,
     amount: Charge,
@@ -51,9 +49,8 @@ pub struct Hold {
     funding: Funding,
 }
 
-impl Hold {
-    /// For `Wallets` implementations only, after the money has actually been set aside.
-    pub fn issued_by_wallet(
+impl HeldTerms {
+    pub const fn new(
         request: RequestId,
         caller: Caller,
         amount: Charge,
@@ -78,12 +75,6 @@ impl Hold {
     pub const fn funding(&self) -> Funding {
         self.funding
     }
-}
-
-#[derive(Debug)]
-pub enum HoldOutcome {
-    Held(Hold),
-    Insufficient { available: Charge },
 }
 
 /// What a settlement did.

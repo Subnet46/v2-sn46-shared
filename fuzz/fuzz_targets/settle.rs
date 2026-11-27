@@ -6,7 +6,7 @@ use sn46_types::ids::{
     AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId, SlotId,
     SlotNo, Uid,
 };
-use sn46_types::money::{Funding, Hold};
+use sn46_types::money::{Funding, HeldTerms};
 use sn46_types::outcome::{AttemptFacts, FaultSide, Served, Settlement};
 use sn46_types::request::Caller;
 use sn46_types::units::{Amount, PerToken, Rate, RateCard, TokenCounts, Tokens, Units};
@@ -39,7 +39,7 @@ fuzz_target!(|input: Input| {
     let caller = Caller { customer: CustomerId::new(1), key: KeyId::new(1) };
     let funding = if input.promo { Funding::Promo } else { Funding::Cash };
     let held = Amount::new(Units::new(input.held));
-    let hold = Hold::issued_by_wallet(RequestId::from_random(7), caller, held, card, funding);
+    let hold = HeldTerms::new(RequestId::from_random(7), caller, held, card, funding);
     let served = match input.outcome % 5 {
         0 => Served::Completed { provider: tokens, ours: None },
         1 => Served::CompletedUncounted { ours: tokens },
