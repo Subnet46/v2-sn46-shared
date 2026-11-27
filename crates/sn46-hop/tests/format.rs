@@ -1,0 +1,190 @@
+//! The hop's own formats parse strictly and round-trip.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+use sn46_hop::format::{
+    Completion, CompletionStatus, CompletionsPage, CompletionsQuery, EnvelopeWord, FIRST,
+    FormatError, GroupNow, GroupRow, HopComment, HopUsage, Meta, QUERY_LEN, Refused, State,
+    hop_comment,
+};
+use sn46_log::trace::ProxyTimings;
+use sn46_types::ids::{
+    AttemptNo, CustomerId, Payee, Provider, RateVersion, RequestId, RouterInstance, Uid,
+};
+use sn46_types::money::Funding;
+use sn46_types::upstream::Billing;
+
+fn meta() -> Meta {
+    Meta {
+        usage: Some(HopUsage { prompt: 100, cached: 10, output: 20 }),
+        raw_model: Some("deepseek-ai/DeepSeek-V4.1-Flash".into()),
+        complete: true,
+        finish: Some("stop".into()),
+        timings: ProxyTimings { ttft_ms: 300, tokens_per_sec: 90, ..ProxyTimings::default() },
+        group: GroupNow { id: 3, capacity: 20, in_flight: 4 },
+    }
+}
+
+#[test]
+fn meta_round_trips_as_one_comment_block() {
+    let line = meta().to_line().unwrap();
+    assert!(line.starts_with(b": sn46-meta v1 {"));
+    assert!(line.ends_with(b"}\n\n"));
+    assert_eq!(hop_comment(&line), Ok(Some(HopComment::Meta(meta()))));
+    assert_eq!(hop_comment(FIRST), Ok(Some(HopComment::First)));
+    assert_eq!(hop_comment(b": keep-alive\n\n"), Ok(None));
+}
+
+#[test]
+fn meta_refuses_unknown_missing_and_impossible() {
+    let json = String::from_utf8(serde_json::to_vec(&meta()).unwrap()).unwrap();
+    let block = |j: &str| format!(": sn46-meta v1 {j}\n\n").into_bytes();
+    let extra = json.replacen('{', r#"{"extra":1,"#, 1);
+    assert_eq!(Meta::from_block(&block(&extra)), Err(FormatError::Malformed));
+    let missing = json.replace(r#""finish":"stop","#, "");
+    assert_eq!(
+        Meta::from_block(&block(&missing)),
+        Err(FormatError::Malformed),
+        "a missing option is an error"
+    );
+    let cached_over = json.replace(r#""cached":10"#, r#""cached":101"#);
+    assert_eq!(Meta::from_block(&block(&cached_over)), Err(FormatError::Range));
+    let v2 = format!(": sn46-meta v2 {json}\n\n");
+    assert!(hop_comment(v2.as_bytes()).is_err(), "another version is an error, not a comment");
+    let odd_model = json.replace("DeepSeek-V4.1-Flash", "Deep Seek");
+    assert_eq!(Meta::from_block(&block(&odd_model)), Err(FormatError::Range));
+}
+
+#[test]
+fn refusals_round_trip_with_their_status() {
+    for r in [
+        Refused::Busy { group: GroupNow { id: 1, capacity: 4, in_flight: 4 } },
+        Refused::Envelope { error: EnvelopeWord::Replay },
+        Refused::TooLarge { limit_bytes: 4_500_000 },
+        Refused::NoKey { provider: Provider::Surplus },
+    ] {
+        assert_eq!(Refused::from_body(&r.to_body()), Ok(r));
+    }
+    assert_eq!(
+        Refused::NoKey { provider: Provider::Surplus }.to_body(),
+        br#"{"refusal":"no_key","provider":"surplus"}"#
+    );
+    assert_eq!(
+        Refused::Busy { group: GroupNow { id: 1, capacity: 1, in_flight: 1 } }.status(),
+        429
+    );
+    assert!(Refused::from_body(br#"{"refusal":"no_key","provider":"surplus","x":1}"#).is_err());
+    assert!(Refused::from_body(br#"{"refusal":"too_large"}"#).is_err());
+    assert!(Refused::from_body(br#"{"refusal":"too_large","limit_bytes":1,"y":2}"#).is_err());
+    assert!(Refused::from_body(br#"{"refusal":"bored"}"#).is_err());
+}
+
+#[test]
+fn state_checks_its_groups() {
+    let row = GroupRow {
+        id: 1,
+        provider: Provider::Surplus,
+        keys: 2,
+        keys_dead: 0,
+        capacity: 8,
+        in_flight: 1,
+        closed_until_ms: 0,
+    };
+    let state = State {
+        boot_id: 7,
+        image_version: "0.1.0".into(),
+        hotkey: None,
+        revocation_version: 3,
+        groups: vec![row],
+    };
+    assert_eq!(State::from_body(&state.to_body().unwrap()), Ok(state.clone()));
+    let twice = State { groups: vec![row, row], ..state.clone() };
+    assert_eq!(twice.to_body(), Err(FormatError::Range));
+    let dead = State { groups: vec![GroupRow { keys_dead: 3, ..row }], ..state };
+    assert_eq!(dead.to_body(), Err(FormatError::Range));
+}
+
+#[test]
+fn the_completion_query_has_one_spelling() {
+    let q = CompletionsQuery {
+        router: RouterInstance::new(2),
+        since_ms: 99,
+        after: Some(5),
+        destination: sn46_types::ids::ProxyIdentity([7; 32]),
+        expires_at: sn46_types::ids::UnixSecs::new(1_800_000_030),
+    };
+    let b = q.to_bytes();
+    assert_eq!(b.len(), QUERY_LEN);
+    assert_eq!(CompletionsQuery::from_bytes(&b), Ok(q));
+    let first = CompletionsQuery { after: None, ..q };
+    assert_eq!(CompletionsQuery::from_bytes(&first.to_bytes()), Ok(first));
+    let mut bad = first.to_bytes();
+    bad[22] = 1; // a cursor with no flag
+    assert_eq!(CompletionsQuery::from_bytes(&bad), Err(FormatError::Malformed));
+}
+
+#[test]
+fn a_completions_page_round_trips_and_is_bounded() {
+    let entry = Completion {
+        request: RequestId::from_random(5),
+        attempt: AttemptNo::FIRST,
+        billing: Billing {
+            customer: CustomerId::new(1),
+            rate: RateVersion::new(1),
+            funding: Funding::Cash,
+            router: RouterInstance::new(2),
+            prompt_bound: 40,
+        },
+        payee: Payee::Uid(Uid::new(3)),
+        slot: sn46_types::ids::SlotNo::new(1).unwrap(),
+        limit_tokens: 64,
+        provider: sn46_types::ids::Provider::Surplus,
+        group: 2,
+        usage: None,
+        own_output: 12,
+        raw_model: None,
+        status: CompletionStatus::RouterGone,
+        timings: ProxyTimings::default(),
+        finished_at_ms: 1_000,
+    };
+    let page = CompletionsPage { entries: vec![entry.clone()], next: Some(1) };
+    assert_eq!(CompletionsPage::from_body(&page.to_body().unwrap()), Ok(page));
+    // A model id is kept and logged by the router: the same characters as in `sn46-meta`.
+    for raw in ["model\nINJECTED", "m\u{1b}[31m", "a b"] {
+        let odd = Completion { raw_model: Some(raw.into()), ..entry.clone() };
+        let page = CompletionsPage { entries: vec![odd], next: None };
+        assert_eq!(page.to_body(), Err(FormatError::Range), "{raw:?}");
+    }
+    // The output limit is the envelope's: 1 to 65,536.
+    for limit_tokens in [0, 65_537] {
+        let odd = Completion { limit_tokens, ..entry.clone() };
+        let page = CompletionsPage { entries: vec![odd], next: None };
+        assert_eq!(page.to_body(), Err(FormatError::Range));
+    }
+    let over = CompletionsPage { entries: vec![entry; 1_001], next: None };
+    assert_eq!(over.to_body(), Err(FormatError::Range));
+}
+
+#[test]
+fn a_state_with_too_many_groups_is_refused_before_the_duplicate_scan() {
+    use sn46_hop::format::{GROUPS_MAX, GroupRow, State};
+    use sn46_types::ids::Provider;
+    let groups = (0..=GROUPS_MAX)
+        .map(|i| GroupRow {
+            id: u16::try_from(i).unwrap(),
+            provider: Provider::Surplus,
+            keys: 1,
+            keys_dead: 0,
+            capacity: 4,
+            in_flight: 0,
+            closed_until_ms: 0,
+        })
+        .collect();
+    let state = State {
+        boot_id: 1,
+        image_version: "v".into(),
+        hotkey: None,
+        revocation_version: 0,
+        groups,
+    };
+    assert!(state.to_body().is_err(), "{} groups is one too many", GROUPS_MAX + 1);
+}

@@ -338,6 +338,7 @@ dependencies = [
  "serde_json",
  "simdutf8",
  "sn46-hop",
+ "sn46-log",
  "sn46-types",
  "thiserror",
 ]

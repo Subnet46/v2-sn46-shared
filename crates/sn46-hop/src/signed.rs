@@ -75,7 +75,9 @@ impl SignedSnapshot {
         let (issuer, rest) = link(rest)?;
         let (control, rest) = link(rest)?;
         let signature: Signature = rest.try_into().map_err(|_| OpenError::Malformed)?;
-        Ok(Self { issuer, control, signature, bytes: bytes.to_vec() })
+        let signed = Self { issuer, control, signature, bytes: bytes.to_vec() };
+        debug_assert_eq!(signed.to_bytes(), b, "one spelling on the wire");
+        Ok(signed)
     }
 
     /// Checks root → issuer → control at `now` against `revoked`, the signature over the bytes,
@@ -100,6 +102,7 @@ impl SignedSnapshot {
         if snapshot.version() <= held {
             return Err(OpenError::Stale { found: snapshot.version(), held });
         }
+        debug_assert_eq!(valid.kind, DelegationKind::Control);
         Ok(snapshot)
     }
 }
@@ -120,7 +123,10 @@ pub fn summary_hash(summary: &EpochSummary) -> [u8; 32] {
 
 /// The signer's signature over a summary's canonical bytes.
 pub fn sign_summary(key: &crate::crypto::SigningKey, summary: &EpochSummary) -> Signature {
-    key.sign(&summary.to_bytes())
+    let bytes = summary.to_bytes();
+    let signature = key.sign(&bytes);
+    debug_assert!(crate::crypto::ed25519_valid(&key.public_key(), &bytes, &signature));
+    signature
 }
 
 /// Whether `signature` is `key`'s over the canonical summary in `bytes`, and the bytes are a

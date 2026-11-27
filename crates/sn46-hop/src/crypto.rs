@@ -13,6 +13,7 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     let d = digest::digest(&digest::SHA256, bytes);
     let mut out = [0u8; 32];
     out.copy_from_slice(d.as_ref());
+    debug_assert_eq!(d.as_ref().len(), 32);
     out
 }
 
@@ -43,6 +44,7 @@ impl SigningKey {
     pub fn public_key(&self) -> PublicKey {
         let mut out = [0u8; 32];
         out.copy_from_slice(self.0.public_key().as_ref());
+        debug_assert_eq!(self.0.public_key().as_ref().len(), 32);
         out
     }
 

@@ -244,6 +244,8 @@ pub enum RecordError {
     Sequence,
     #[error("the payee and the slot disagree, or the house is owed money")]
     Payee,
+    #[error("the rate card is not the version the attempt was billed at")]
+    Rate,
 }
 
 impl SettlementFields {

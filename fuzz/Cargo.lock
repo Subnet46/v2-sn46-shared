@@ -309,7 +309,10 @@ dependencies = [
  "aws-lc-rs",
  "bytes",
  "memchr",
+ "serde",
+ "serde_json",
  "simdutf8",
+ "sn46-log",
  "sn46-types",
  "thiserror",
 ]

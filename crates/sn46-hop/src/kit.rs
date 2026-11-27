@@ -86,6 +86,11 @@ impl Kit {
             delegate(&issuer_key, DelegationKind::Control, KIT_CONTROL, &control_key, now)?;
         let list = RevocationList::new(1, Vec::new())?;
         let revocations = SignedRevocations { signature: issuer_key.sign(&list.to_bytes()), list };
+        debug_assert!(
+            revocations
+                .check(&root.public_key(), &issuer, now, crate::crypto::ed25519_valid)
+                .is_ok()
+        );
         Ok(Self { root, issuer_key, router_key, control_key, issuer, router, control, revocations })
     }
 
@@ -138,6 +143,7 @@ impl Kit {
             revocations: self.revocations.clone(),
         };
         let bytes = Snapshot::new(parts)?.to_bytes();
+        debug_assert!(Snapshot::parse(&bytes).is_ok(), "the kit's snapshot parses");
         Ok(SignedSnapshot {
             issuer: self.issuer,
             control: self.control,
@@ -173,5 +179,12 @@ fn delegate(
 ) -> Result<SignedDelegation, KitError> {
     let not_after = UnixSecs::new(now.get().saturating_add(kind.lifetime_secs_max()));
     let delegation = Delegation::new(kind, instance, child.public_key(), now, not_after)?;
-    Ok(SignedDelegation { delegation, signature: parent.sign(&delegation.to_bytes()) })
+    let signature = parent.sign(&delegation.to_bytes());
+    debug_assert!(crate::crypto::ed25519_valid(
+        &parent.public_key(),
+        &delegation.to_bytes(),
+        &signature
+    ));
+    debug_assert!(delegation.current(now));
+    Ok(SignedDelegation { delegation, signature })
 }

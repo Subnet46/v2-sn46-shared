@@ -180,6 +180,39 @@ impl Acceptor {
         debug_assert!(self.chains.len() <= CHAINS_KEPT);
     }
 
+    /// Whether a router may read this proxy's completion memory (P0 §3): the query is for this
+    /// proxy, has not expired and does not live too long, is signed by a router key under a valid
+    /// chain, and asks only for that router's own attempts.
+    pub fn authorize_query(
+        &self,
+        query: &[u8; crate::format::QUERY_LEN],
+        signature: &[u8; 64],
+        presented: (&SignedDelegation, &SignedDelegation),
+        now: UnixSecs,
+    ) -> Result<crate::format::CompletionsQuery, Refusal> {
+        let parsed =
+            crate::format::CompletionsQuery::from_bytes(query).map_err(|_| Refusal::Malformed)?;
+        if parsed.destination != self.own {
+            return Err(Refusal::Destination);
+        }
+        let expires_at = parsed.expires_at.get();
+        if expires_at <= now.get() {
+            return Err(Refusal::Expired);
+        }
+        if expires_at.saturating_sub(now.get()) > self.cache.lifetime_max_secs() {
+            return Err(Refusal::TooFarAhead);
+        }
+        let (valid, _) = self.chain(presented.0, presented.1, now)?;
+        if !crate::crypto::ed25519_valid(&valid.key, query, signature) {
+            return Err(Refusal::Signature);
+        }
+        if valid.instance != parsed.router {
+            return Err(Refusal::Router);
+        }
+        debug_assert!(parsed.expires_at.get() > now.get());
+        Ok(parsed)
+    }
+
     /// The whole check, cheapest first: decode, destination, payee, expiry, body; then the chain
     /// and the router it names, the signature; then the replay cache.
     pub fn accept_arrival(
@@ -577,6 +610,57 @@ mod tests {
             Err(Refusal::Router)
         );
         assert_eq!(a.cache().live(), 0, "nothing was remembered for it");
+    }
+
+    fn query(router: RouterInstance) -> crate::format::CompletionsQuery {
+        crate::format::CompletionsQuery {
+            router,
+            since_ms: 0,
+            after: None,
+            destination: ProxyIdentity([1; 32]),
+            expires_at: UnixSecs::new(NOW.get() + 30),
+        }
+    }
+
+    #[test]
+    fn a_router_reads_only_its_own_completions() {
+        let kit = kit();
+        let a = acceptor(&kit);
+        let own = query(crate::kit::KIT_ROUTER);
+        let bytes = own.to_bytes();
+        let sig = kit.router_key.sign(&bytes);
+        let presented = (&kit.issuer, &kit.router);
+        assert_eq!(a.authorize_query(&bytes, &sig, presented, NOW), Ok(own));
+        let foreign = query(RouterInstance::new(9)).to_bytes();
+        let sig_foreign = kit.router_key.sign(&foreign);
+        assert_eq!(a.authorize_query(&foreign, &sig_foreign, presented, NOW), Err(Refusal::Router));
+        let by_control = kit.control_key.sign(&bytes);
+        assert_eq!(a.authorize_query(&bytes, &by_control, presented, NOW), Err(Refusal::Signature));
+        assert!(matches!(
+            a.authorize_query(&bytes, &sig, (&kit.issuer, &kit.control), NOW),
+            Err(Refusal::Delegation(_))
+        ));
+    }
+
+    #[test]
+    fn a_completion_query_is_for_one_proxy_and_a_short_time() {
+        // Seen once, a signed query must not open another proxy's memory, nor this one's later.
+        let kit = kit();
+        let a = acceptor(&kit);
+        let presented = (&kit.issuer, &kit.router);
+        let ask = |q: crate::format::CompletionsQuery, now| {
+            let bytes = q.to_bytes();
+            a.authorize_query(&bytes, &kit.router_key.sign(&bytes), presented, now)
+        };
+        let good = query(crate::kit::KIT_ROUTER);
+        let elsewhere =
+            crate::format::CompletionsQuery { destination: ProxyIdentity([2; 32]), ..good };
+        assert_eq!(ask(elsewhere, NOW), Err(Refusal::Destination));
+        assert_eq!(ask(good, UnixSecs::new(NOW.get() + 30)), Err(Refusal::Expired));
+        assert_eq!(ask(good, UnixSecs::new(NOW.get() + 29)), Ok(good));
+        let far =
+            crate::format::CompletionsQuery { expires_at: UnixSecs::new(NOW.get() + 61), ..good };
+        assert_eq!(ask(far, NOW), Err(Refusal::TooFarAhead));
     }
 
     fn by(key: &crate::crypto::SigningKey, list: RevocationList) -> SignedRevocations {
