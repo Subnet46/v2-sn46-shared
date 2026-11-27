@@ -247,12 +247,15 @@ fn process(
         let line = scan.line_start..terminator;
         scan.line_start = next;
         scan.scan_from = next;
+        // The limit is checked before each line is taken in, not only when the event ends: a
+        // field of a multi-line event is copied into `scratch`, so a late check let one oversized
+        // event hold far more than the limit (found by review).
+        if next.saturating_sub(block_start).saturating_sub(pass.added_len) > pass.limit {
+            return Err(SplitError::EventTooLarge);
+        }
         if line.start < line.end {
             field(buffer, line, scan, scratch);
             continue;
-        }
-        if next.saturating_sub(block_start).saturating_sub(pass.added_len) > pass.limit {
-            return Err(SplitError::EventTooLarge);
         }
         emit(Block { buffer, range: block_start..next, scan, scratch }, pass, on_event);
         scan.data = Data::None;
@@ -476,5 +479,30 @@ impl Splitter {
         self.scan = Scan::default();
         self.debug_check();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_multi_line_event_is_refused_before_it_is_joined() {
+        let limit = 1024;
+        // Two data lines of three times the limit each, then the blank line, in one chunk.
+        let line = format!("data: {}\n", "x".repeat(3 * limit));
+        let chunk = format!("{line}{line}\n");
+        let pass = Pass { limit, at_end: false, chunk_at: Some(0), added_len: 0 };
+        let mut scratch = Vec::new();
+        let mut events = 0usize;
+        let got = process(chunk.as_bytes(), &mut Scan::default(), &mut scratch, pass, &mut |_| {
+            events += 1;
+        });
+        assert_eq!(got, Err(SplitError::EventTooLarge));
+        assert_eq!(events, 0);
+        assert!(scratch.len() <= limit, "joined {} bytes for a {limit}-byte limit", scratch.len());
+        // And through the public splitter.
+        let mut splitter = Splitter::new(limit);
+        assert_eq!(splitter.feed(chunk.as_bytes(), |_| {}), Err(SplitError::EventTooLarge));
     }
 }
