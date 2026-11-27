@@ -1,0 +1,23 @@
+[package]
+name = "sn46-hop"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "What both ends of the router-proxy hop agree on: the envelope check, the replay cache, SSE events, the hop comments and refusal bodies, and the one crypto provider."
+
+[lints]
+workspace = true
+
+[dependencies]
+# Chunks arrive and leave as `Bytes`.
+bytes = "1"
+# Line ends and string ends are found with SIMD (experiment M: the splitter and the string scan).
+memchr = "2"
+# One SIMD UTF-8 check per event instead of one per string (experiment M1, M7).
+simdutf8 = "0.1"
+sn46-types = { path = "../sn46-types" }
+thiserror = "2"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
