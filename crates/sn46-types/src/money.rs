@@ -1,11 +1,8 @@
 //! Customer money. The seam whose implementation is still open.
 
-use std::future::Future;
-
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{Model, RequestId};
-use crate::outcome::Settlement;
 use crate::request::Caller;
 use crate::units::{Charge, Owed, RateCard};
 
@@ -114,42 +111,6 @@ pub enum MoneyError {
     Unavailable,
 }
 
-/// Admission and settlement of customer money.
-///
-/// Required of every implementation (experiment D):
-/// - `hold` never overdraws, however many callers race;
-/// - `settle` writes the charge, the usage row and the miner's claim atomically, keyed by the
-///   request id, so a retry after a lost reply returns the stored result;
-/// - after a crash, holds nobody will settle are returned.
-///
-/// Which implementation (experiments F, G, L). The first customer is one account, so nearly every
-/// hold hits the same balance, and that decides it:
-/// - a database write per hold cannot work: on one hot row, throughput is about one over the commit
-///   flush time, shared by holds and settles, however many routers there are (it collapsed above
-///   about 60 requests a second on a disk with a 3-7 ms flush, and a 1 ms network hop alone limits
-///   a transaction to about 165 a second);
-/// - Redis is fast and exact for the hold but loses acknowledged charges on a crash unless every
-///   write is flushed, which costs 6-15 ms;
-/// - what held up: each router LEASES a slice of a balance from the durable ledger and admits
-///   against it in memory (under 0.01 ms, zero overdraft, a database crash invisible to customers
-///   for the life of the lease), and settlements go to a local append-only spool that is replayed
-///   into the ledger in batches (two SIGKILL runs with 200,000 and 400,000 records: none lost, none
-///   duplicated).
-///
-/// The cost of leasing is stranded money: an idle router's slice is unavailable to the others until
-/// it is returned or expires, which matters only for a nearly empty wallet.
-pub trait Wallets: Send + Sync {
-    fn hold(
-        &self,
-        request: RequestId,
-        caller: Caller,
-        amount: Charge,
-        rate: RateCard,
-    ) -> impl Future<Output = Result<HoldOutcome, MoneyError>> + Send;
-    fn settle(&self, s: Settlement) -> impl Future<Output = Result<Settled, MoneyError>> + Send;
-    fn release(&self, hold: Hold) -> impl Future<Output = Result<(), MoneyError>> + Send;
-}
-
 /// The rate card in force. Read on every request, so implementations keep it in memory (`RateCard`
 /// is `Copy`).
 pub trait Rates: Send + Sync {
@@ -168,28 +129,6 @@ pub struct Lease {
     /// Increases with every lease the ledger grants this router for this customer: fences a late
     /// return.
     pub token: u64,
-}
-
-/// The durable ledger as a router sees it: leases out, settlements in.
-pub trait LeaseLedger: Send + Sync {
-    /// Ask for up to `want` more. Granted less (or zero) when the balance is short.
-    fn lease(
-        &self,
-        customer: crate::ids::CustomerId,
-        want: Charge,
-    ) -> impl Future<Output = Result<Lease, MoneyError>> + Send;
-    /// Give back what was not used.
-    fn give_back(
-        &self,
-        lease: Lease,
-        unused: Charge,
-    ) -> impl Future<Output = Result<(), MoneyError>> + Send;
-    /// Write a batch of settlements. Idempotent per request id, so a spool replayed after a crash
-    /// is harmless.
-    fn record(
-        &self,
-        batch: &[SettlementRecord],
-    ) -> impl Future<Output = Result<(), MoneyError>> + Send;
 }
 
 /// Everything the ledger writes for one finished request: who, what, at which rate, and the

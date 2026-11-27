@@ -50,19 +50,6 @@ pub struct SlotView {
     pub limit_group: Option<u32>,
 }
 
-/// The order in which to try slots for one request.
-///
-/// Decision: spread traffic, prefer faster slots, keep a conversation on the same slot for cache
-/// hits, and move only when that slot fails. The prototype's rule (experiment K): weighted
-/// rendezvous hashing on the affinity key over usable slots, weight by speed tier, slots above 1.5x
-/// mean load skipped. It spread 1,500 conversations 25/25/24/26% and limited a miner failure to 26%
-/// of live streams, where fastest-first had put 77% on one miner.
-pub trait Selector: Send + Sync {
-    /// Writes the order into `out` (cleared first), so the hot path reuses one buffer and allocates
-    /// nothing. `out` never holds more than `SLOTS_MAX` entries, and never the same slot twice.
-    fn order(&self, query: RouteQuery, slots: &[SlotView], out: &mut Vec<SlotId>);
-}
-
 /// What is being routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteQuery {

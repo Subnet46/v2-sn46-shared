@@ -65,7 +65,7 @@ impl Served {
 }
 
 /// Everything needed to close a served request, with the hold it closes inside it. Building one
-/// consumes the [`Hold`]; [`crate::money::Wallets::settle`] consumes the settlement. Written with
+/// consumes the [`Hold`]; the wallet consumes the settlement. Written with
 /// the charge, the usage row and the miner's claim in ONE transaction (experiment D).
 ///
 /// A request that never produced output is not a settlement: its hold is released.
@@ -97,7 +97,7 @@ impl Settlement {
         &self.served
     }
 
-    /// The whole money rule in one place, pure, so every `Wallets` implementation computes the same
+    /// The whole money rule in one place, pure, so every wallet computes the same
     /// numbers.
     pub fn compute(&self) -> Settled {
         let (tokens, _) = self.served.billed();
