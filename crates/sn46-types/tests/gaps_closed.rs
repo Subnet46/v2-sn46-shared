@@ -5,7 +5,7 @@ use sn46_types::attest::{ENVELOPE_LEN, Envelope, EnvelopeError};
 use sn46_types::epoch::{ConsensusMode, Pool, PoolInputs, RowError, RowShape, WeightRow};
 use sn46_types::ids::{EpochId, Model, Provider, Uid, UnixMillis};
 use sn46_types::request::{AffinityKey, OutputLimit};
-use sn46_types::routing::AdmissionLimits;
+use sn46_types::routing::{AdmissionLimits, AdmissionSpec, LimitsError};
 use sn46_types::units::{CustomerSide, Rate, RateCard};
 
 fn uid(n: u16) -> Uid {
@@ -134,17 +134,37 @@ fn rows_pools_rates_and_epochs_read_from_outside_are_validated() {
 
 #[test]
 fn limits_of_zero_are_refused_and_small_helpers_exist() {
-    let ok = AdmissionLimits {
+    // G8: every limit the request machine needs is in the shared limits, checked once.
+    let ok = AdmissionSpec {
         global_in_flight: 1,
         per_customer_in_flight: 1,
         max_attempts: 1,
         first_token_timeout_ms: 1,
+        first_token_total_ms: 2,
         write_timeout_ms: 1,
         drain_secs: 1,
+        stream_idle_timeout_ms: 1,
+        pending_bytes_max: 1,
+        json_bytes_max: 1,
+        answer_bytes_max: 1,
+        header_hold_ms: 1,
+        keep_alive_ms: 1,
+        hedge_base_ms: 1,
     };
-    assert!(ok.validate().is_ok());
-    assert!(AdmissionLimits { max_attempts: 0, ..ok }.validate().is_err());
-    assert!(AdmissionLimits { drain_secs: 0, ..ok }.validate().is_err());
+    assert!(AdmissionLimits::new(ok).is_ok());
+    let refused = |spec| AdmissionLimits::new(spec).unwrap_err();
+    assert_eq!(refused(AdmissionSpec { max_attempts: 0, ..ok }), LimitsError::NoAttempts);
+    assert_eq!(refused(AdmissionSpec { drain_secs: 0, ..ok }), LimitsError::Zero);
+    assert_eq!(refused(AdmissionSpec { keep_alive_ms: 0, ..ok }), LimitsError::Zero);
+    assert_eq!(
+        refused(AdmissionSpec { answer_bytes_max: 0, ..ok }),
+        LimitsError::AnswerBelowPending
+    );
+    assert_eq!(
+        refused(AdmissionSpec { first_token_timeout_ms: 3, ..ok }),
+        LimitsError::AttemptAboveTotal
+    );
+    assert_eq!(refused(AdmissionSpec { header_hold_ms: 2, ..ok }), LimitsError::HoldAboveTotal);
 
     assert_eq!(AffinityKey::from_hash(7).get(), 7);
     let t = UnixMillis::new(u64::MAX - 5);
