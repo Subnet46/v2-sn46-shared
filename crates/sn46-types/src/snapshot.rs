@@ -443,6 +443,7 @@ mod wire {
         SnapshotError, SpeedFactor, SpeedStep, WhitelistRow,
     };
     use crate::attest::{Measurement, OsMeasurements};
+    use crate::hex::{hex, unhex, unhex_vec};
     use crate::ids::{Coldkey, Hotkey, Provider, Uid, UnixSecs};
     use crate::trust::{RevocationList, SignedRevocations};
     use crate::units::{MinerSide, Rate, RateCard};
@@ -613,8 +614,10 @@ mod wire {
                 })
                 .collect::<Result<_, SnapshotError>>()?;
             let policies = self.policies.into_iter().map(policy_from).collect::<Result<_, _>>()?;
-            let list = RevocationList::from_bytes(&unhex_vec(&self.revocations.list)?)
-                .map_err(|_| SnapshotError::Revocations)?;
+            let list = RevocationList::from_bytes(
+                &unhex_vec(&self.revocations.list).ok_or(SnapshotError::Hex)?,
+            )
+            .map_err(|_| SnapshotError::Revocations)?;
             Ok(Snapshot {
                 version: self.version,
                 issued_at: self.issued_at,
@@ -648,14 +651,14 @@ mod wire {
                     .collect(),
                 revocations: SignedRevocations {
                     list,
-                    signature: unhex(&self.revocations.signature)?,
+                    signature: unhex(&self.revocations.signature).ok_or(SnapshotError::Hex)?,
                 },
             })
         }
     }
 
     fn policy_from(p: PolicyDoc) -> Result<Policy, SnapshotError> {
-        let m = |s: &String| unhex::<48>(s).map(Measurement);
+        let m = |s: &String| unhex::<48>(s).map(Measurement).ok_or(SnapshotError::Hex);
         let os = p
             .os
             .iter()
@@ -663,7 +666,11 @@ mod wire {
                 Ok(OsMeasurements { mrtd: m(mrtd)?, rtmr0: m(r0)?, rtmr1: m(r1)?, rtmr2: m(r2)? })
             })
             .collect::<Result<_, SnapshotError>>()?;
-        let images = p.images.iter().map(|i| unhex::<32>(i)).collect::<Result<_, _>>()?;
+        let images = p
+            .images
+            .iter()
+            .map(|i| unhex::<32>(i).ok_or(SnapshotError::Hex))
+            .collect::<Result<_, _>>()?;
         Ok(Policy {
             id: p.id,
             dev: p.dev,
@@ -672,43 +679,6 @@ mod wire {
             accept_out_of_date_for_secs: p.accept_out_of_date_for_secs,
             reattest_every_secs: p.reattest_every_secs,
         })
-    }
-
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    fn hex(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-        for &b in bytes {
-            for n in [b >> 4, b & 0x0f] {
-                out.push(char::from(HEX.get(usize::from(n)).copied().unwrap_or(b'0')));
-            }
-        }
-        out
-    }
-
-    fn nibble(c: u8) -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
-            b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
-            _ => None,
-        }
-    }
-
-    fn unhex_vec(s: &str) -> Result<Vec<u8>, SnapshotError> {
-        let b = s.as_bytes();
-        if !b.len().is_multiple_of(2) {
-            return Err(SnapshotError::Hex);
-        }
-        b.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[hi, lo]| Some((nibble(hi)? << 4) | nibble(lo)?))
-            .collect::<Option<Vec<u8>>>()
-            .ok_or(SnapshotError::Hex)
-    }
-
-    fn unhex<const N: usize>(s: &str) -> Result<[u8; N], SnapshotError> {
-        unhex_vec(s)?.try_into().map_err(|_| SnapshotError::Hex)
     }
 }
 

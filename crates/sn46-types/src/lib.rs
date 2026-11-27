@@ -50,6 +50,7 @@ pub mod attest;
 pub mod count;
 pub mod epoch;
 pub mod error;
+mod hex;
 pub mod ids;
 pub mod json;
 pub mod money;

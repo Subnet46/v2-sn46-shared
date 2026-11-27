@@ -555,6 +555,13 @@ impl EpochId {
         }
         earlier.end < self.start
     }
+    /// True when `self` starts the block after `earlier` ends, on the same subnet: the next
+    /// epoch, with none skipped (work of epoch N is paid in N+1, ADR 0009).
+    pub fn immediately_follows(&self, earlier: &Self) -> bool {
+        self.network == earlier.network
+            && self.netuid == earlier.netuid
+            && earlier.end.get().checked_add(1) == Some(self.start.get())
+    }
 }
 
 #[cfg(test)]
@@ -608,6 +615,11 @@ mod tests {
         assert!(e(200, 100).is_none());
         assert!(e(201, 300).unwrap().follows(&e(101, 200).unwrap()));
         assert!(!e(150, 300).unwrap().follows(&e(101, 200).unwrap()));
+        assert!(e(201, 300).unwrap().immediately_follows(&e(101, 200).unwrap()));
+        assert!(
+            !e(202, 300).unwrap().immediately_follows(&e(101, 200).unwrap()),
+            "one block skipped"
+        );
     }
 
     #[test]

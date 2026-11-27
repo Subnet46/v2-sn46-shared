@@ -92,3 +92,9 @@ name = "snapshot"
 path = "fuzz_targets/snapshot.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "summary_canonical"
+path = "fuzz_targets/summary_canonical.rs"
+test = false
+doc = false

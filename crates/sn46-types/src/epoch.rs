@@ -5,7 +5,7 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{EpochId, Hotkey, Model, Netuid, RateVersion, Uid};
-use crate::units::{Owed, Units};
+use crate::units::{Owed, Tokens, Units};
 
 /// How the subnet reaches consensus. It changes how a row is built and who may submit it
 /// (experiment B).
@@ -21,21 +21,35 @@ pub enum ConsensusMode {
 }
 
 /// One model's traffic for one miner in one epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelLine {
     pub model: Model,
     pub rate: RateVersion,
     pub requests: u64,
-    pub prompt: u64,
-    pub cached: u64,
-    pub completion: u64,
+    /// Checked counts (T10): the audit prices them against the line's rate card.
+    pub tokens: Tokens,
     pub owed: Owed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Whether the row may pay a line. Recomputed from the metagraph by every audit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    Payable,
+    /// The hotkey holds no UID now. A row naming a UID nobody holds fails as a whole, and one
+    /// naming a UID somebody else holds pays the wrong miner.
+    Deregistered,
+    /// The chain burns what this hotkey earns.
+    OwnerColdkey,
+    /// The line's UID is where the burn goes.
+    BurnUid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinerLine {
     pub hotkey: Hotkey,
     pub uid: Uid,
+    pub standing: Standing,
     /// Carried from earlier epochs. Claims below one weight step (about $0.001 per epoch) get
     /// weight 0 and wait here, as does whatever a short pool left unpaid (experiment C). Never
     /// negative: refunds are on us.
@@ -44,6 +58,40 @@ pub struct MinerLine {
     pub claim: Owed,
     pub weight: u16,
     pub models: Vec<ModelLine>,
+}
+
+/// Cash paid against a miner's carried balance between the previous epoch and this one. Built and
+/// switched off (ADR 0003): until top-ups are on, the list is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopUp {
+    pub hotkey: Hotkey,
+    pub amount: Owed,
+}
+
+/// The ledger rows an epoch covers: `ledger_seq` in `(from_seq, to_seq]` (P0 §5). The next epoch
+/// starts where this one ended, so no row is skipped or counted twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watermarks {
+    from_seq: u64,
+    to_seq: u64,
+}
+
+impl Watermarks {
+    /// `None` when the range runs backwards. An empty range (`from == to`) is an epoch with no
+    /// settled work.
+    pub const fn new(from_seq: u64, to_seq: u64) -> Option<Self> {
+        if from_seq <= to_seq { Some(Self { from_seq, to_seq }) } else { None }
+    }
+    pub const fn from_seq(&self) -> u64 {
+        self.from_seq
+    }
+    pub const fn to_seq(&self) -> u64 {
+        self.to_seq
+    }
+    /// The range that comes right after this one.
+    pub const fn follows(&self, previous: &Self) -> bool {
+        self.from_seq == previous.to_seq
+    }
 }
 
 /// The emission available to miners for one epoch. From `PendingServerEmission` and the subnet's
@@ -133,16 +181,305 @@ impl Pool {
 /// An auditor can check every sum, that no line is owed more than rate x tokens, and that the row
 /// follows from the claims and the pool. It cannot check that the requests happened or which model
 /// ran.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Its bytes are canonical JSON ([`EpochSummary::to_bytes`], [`EpochSummary::parse`]): fields in
+/// declaration order, lines ascending by (UID, hotkey), model lines by (model, rate version),
+/// top-ups by hotkey, no maps, every 64-bit amount a decimal string. The hash chain over summaries
+/// is a SHA-256 of those bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochSummary {
-    pub epoch: EpochId,
+    /// The epoch whose work this pays for (by watermark).
+    pub claim_epoch: EpochId,
+    /// The epoch during which the row is submitted: the one right after (C4).
+    pub pay_epoch: EpochId,
     pub mode: ConsensusMode,
-    /// SHA-256 of the previous summary's signed bytes, so balances form a chain. All zero for the
-    /// first.
+    /// SHA-256 of the previous summary's bytes, so balances form a chain. All zero for the first.
     pub previous: [u8; 32],
+    pub watermarks: Watermarks,
     pub pool: Pool,
-    pub miners: Vec<MinerLine>,
+    pub burn_uid: Uid,
     pub burn_weight: u16,
+    pub top_ups: Vec<TopUp>,
+    pub miners: Vec<MinerLine>,
+}
+
+/// Most lines one summary carries, and most model lines per line.
+pub const SUMMARY_LINES_MAX: usize = 16_384;
+pub const SUMMARY_MODEL_LINES_MAX: usize = 64;
+/// Largest summary document, in bytes.
+pub const SUMMARY_BYTES_MAX: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SummaryBytesError {
+    #[error("larger than {SUMMARY_BYTES_MAX} bytes")]
+    TooLarge,
+    #[error("not a summary document")]
+    Malformed,
+    #[error("the pay epoch does not follow the claim epoch")]
+    PayEpoch,
+    #[error("the watermarks run backwards")]
+    Watermarks,
+    #[error("more lines than a summary carries")]
+    TooMany,
+    #[error("lines, model lines or top-ups are out of order or repeat a key")]
+    Order,
+    #[error("the bytes are not the canonical spelling")]
+    NotCanonical,
+}
+
+impl EpochSummary {
+    /// The canonical bytes: what is hashed, signed and stored.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let bytes = serde_json::to_vec(&summary_wire::Doc::from(self)).unwrap_or_default();
+        debug_assert!(!bytes.is_empty(), "a summary always serialises");
+        bytes
+    }
+
+    /// Strict: unknown fields, broken order, a pay epoch that does not follow, backwards
+    /// watermarks and any non-canonical spelling are refused. The sums are the audit's to check.
+    pub fn parse(bytes: &[u8]) -> Result<Self, SummaryBytesError> {
+        if bytes.len() > SUMMARY_BYTES_MAX {
+            return Err(SummaryBytesError::TooLarge);
+        }
+        let doc: summary_wire::Doc =
+            serde_json::from_slice(bytes).map_err(|_| SummaryBytesError::Malformed)?;
+        let summary = doc.into_summary()?;
+        summary.check_shape()?;
+        if summary.to_bytes() != bytes {
+            return Err(SummaryBytesError::NotCanonical);
+        }
+        debug_assert!(summary.miners.len() <= SUMMARY_LINES_MAX);
+        Ok(summary)
+    }
+
+    /// The structure every summary has, whoever built it.
+    pub fn check_shape(&self) -> Result<(), SummaryBytesError> {
+        if !self.pay_epoch.immediately_follows(&self.claim_epoch) {
+            return Err(SummaryBytesError::PayEpoch);
+        }
+        if self.miners.len() > SUMMARY_LINES_MAX
+            || self.top_ups.len() > SUMMARY_LINES_MAX
+            || self.miners.iter().any(|m| m.models.len() > SUMMARY_MODEL_LINES_MAX)
+        {
+            return Err(SummaryBytesError::TooMany);
+        }
+        let lines = self.miners.windows(2).all(|w| match w {
+            [a, b] => (a.uid, a.hotkey) < (b.uid, b.hotkey),
+            _ => true,
+        });
+        let models = self.miners.iter().all(|m| {
+            m.models.windows(2).all(|w| match w {
+                [a, b] => (a.model, a.rate) < (b.model, b.rate),
+                _ => true,
+            })
+        });
+        let top_ups = self.top_ups.windows(2).all(|w| match w {
+            [a, b] => a.hotkey < b.hotkey,
+            _ => true,
+        });
+        let mut hotkeys: Vec<Hotkey> = self.miners.iter().map(|m| m.hotkey).collect();
+        hotkeys.sort_unstable();
+        let unique = hotkeys.windows(2).all(|w| w.first() != w.last());
+        debug_assert_eq!(hotkeys.len(), self.miners.len());
+        if lines && models && top_ups && unique { Ok(()) } else { Err(SummaryBytesError::Order) }
+    }
+}
+
+/// The summary's JSON shape. Private: the only way in or out is through [`EpochSummary`].
+mod summary_wire {
+    use serde::{Deserialize, Serialize};
+
+    use super::{
+        ConsensusMode, EpochSummary, MinerLine, ModelLine, Pool, PoolInputs, Standing,
+        SummaryBytesError, TopUp, Watermarks,
+    };
+    use crate::hex::{hex, unhex};
+    use crate::ids::{EpochId, Hotkey, Model, RateVersion, Uid};
+    use crate::units::{Owed, TokenCounts, Tokens, Units};
+
+    /// A 64-bit number as a decimal string: canonical (no sign, no leading zero) and safe for any
+    /// JSON reader.
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Dec(String);
+
+    impl Dec {
+        fn of(n: u64) -> Self {
+            Self(n.to_string())
+        }
+        fn get(&self) -> Result<u64, SummaryBytesError> {
+            let canonical = self.0 == "0" || (!self.0.starts_with('0') && !self.0.is_empty());
+            let digits = self.0.bytes().all(|b| b.is_ascii_digit());
+            if !canonical || !digits {
+                return Err(SummaryBytesError::Malformed);
+            }
+            self.0.parse().map_err(|_| SummaryBytesError::Malformed)
+        }
+        fn owed(&self) -> Result<Owed, SummaryBytesError> {
+            self.get().map(|n| Owed::new(Units::new(n)))
+        }
+    }
+
+    fn dec_owed(o: Owed) -> Dec {
+        Dec::of(o.units().get())
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Doc {
+        claim_epoch: EpochId,
+        pay_epoch: EpochId,
+        mode: ConsensusMode,
+        previous: String,
+        from_seq: Dec,
+        to_seq: Dec,
+        alpha_rao: Dec,
+        units_per_alpha: Dec,
+        burn_uid: Uid,
+        burn_weight: u16,
+        top_ups: Vec<TopUpDoc>,
+        miners: Vec<LineDoc>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TopUpDoc {
+        hotkey: Hotkey,
+        amount: Dec,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LineDoc {
+        hotkey: Hotkey,
+        uid: Uid,
+        standing: Standing,
+        balance_before: Dec,
+        owed: Dec,
+        claim: Dec,
+        weight: u16,
+        models: Vec<ModelDoc>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ModelDoc {
+        model: Model,
+        rate: RateVersion,
+        requests: Dec,
+        prompt: Dec,
+        cached: Dec,
+        completion: Dec,
+        reasoning: Dec,
+        owed: Dec,
+    }
+
+    impl From<&EpochSummary> for Doc {
+        fn from(s: &EpochSummary) -> Self {
+            Self {
+                claim_epoch: s.claim_epoch,
+                pay_epoch: s.pay_epoch,
+                mode: s.mode,
+                previous: hex(&s.previous),
+                from_seq: Dec::of(s.watermarks.from_seq()),
+                to_seq: Dec::of(s.watermarks.to_seq()),
+                alpha_rao: Dec::of(s.pool.alpha_rao()),
+                units_per_alpha: Dec::of(s.pool.units_per_alpha()),
+                burn_uid: s.burn_uid,
+                burn_weight: s.burn_weight,
+                top_ups: s
+                    .top_ups
+                    .iter()
+                    .map(|t| TopUpDoc { hotkey: t.hotkey, amount: dec_owed(t.amount) })
+                    .collect(),
+                miners: s.miners.iter().map(line_doc).collect(),
+            }
+        }
+    }
+
+    fn line_doc(m: &MinerLine) -> LineDoc {
+        LineDoc {
+            hotkey: m.hotkey,
+            uid: m.uid,
+            standing: m.standing,
+            balance_before: dec_owed(m.balance_before),
+            owed: dec_owed(m.owed),
+            claim: dec_owed(m.claim),
+            weight: m.weight,
+            models: m.models.iter().map(model_doc).collect(),
+        }
+    }
+
+    fn model_doc(l: &ModelLine) -> ModelDoc {
+        let t = TokenCounts::from(l.tokens);
+        ModelDoc {
+            model: l.model,
+            rate: l.rate,
+            requests: Dec::of(l.requests),
+            prompt: Dec::of(t.prompt),
+            cached: Dec::of(t.cached),
+            completion: Dec::of(t.completion),
+            reasoning: Dec::of(t.reasoning),
+            owed: dec_owed(l.owed),
+        }
+    }
+
+    impl Doc {
+        pub(super) fn into_summary(self) -> Result<EpochSummary, SummaryBytesError> {
+            let watermarks = Watermarks::new(self.from_seq.get()?, self.to_seq.get()?)
+                .ok_or(SummaryBytesError::Watermarks)?;
+            let inputs = PoolInputs {
+                alpha_rao: self.alpha_rao.get()?,
+                units_per_alpha: self.units_per_alpha.get()?,
+            };
+            let top_ups = self
+                .top_ups
+                .iter()
+                .map(|t| Ok(TopUp { hotkey: t.hotkey, amount: t.amount.owed()? }))
+                .collect::<Result<_, SummaryBytesError>>()?;
+            Ok(EpochSummary {
+                claim_epoch: self.claim_epoch,
+                pay_epoch: self.pay_epoch,
+                mode: self.mode,
+                previous: unhex(&self.previous).ok_or(SummaryBytesError::Malformed)?,
+                watermarks,
+                pool: Pool::try_new(inputs).map_err(|_| SummaryBytesError::Malformed)?,
+                burn_uid: self.burn_uid,
+                burn_weight: self.burn_weight,
+                top_ups,
+                miners: self.miners.iter().map(line_from).collect::<Result<_, _>>()?,
+            })
+        }
+    }
+
+    fn line_from(l: &LineDoc) -> Result<MinerLine, SummaryBytesError> {
+        Ok(MinerLine {
+            hotkey: l.hotkey,
+            uid: l.uid,
+            standing: l.standing,
+            balance_before: l.balance_before.owed()?,
+            owed: l.owed.owed()?,
+            claim: l.claim.owed()?,
+            weight: l.weight,
+            models: l.models.iter().map(model_from).collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn model_from(m: &ModelDoc) -> Result<ModelLine, SummaryBytesError> {
+        let counts = TokenCounts {
+            prompt: m.prompt.get()?,
+            cached: m.cached.get()?,
+            completion: m.completion.get()?,
+            reasoning: m.reasoning.get()?,
+        };
+        Ok(ModelLine {
+            model: m.model,
+            rate: m.rate,
+            requests: m.requests.get()?,
+            tokens: Tokens::new(counts).map_err(|_| SummaryBytesError::Malformed)?,
+            owed: m.owed.owed()?,
+        })
+    }
 }
 
 /// The total every row sums to.
@@ -370,14 +707,70 @@ pub enum PreSubmitCheck {
     NotStale,
 }
 
-/// What the chain actually paid for serving, in alpha rao per hotkey. Settlement is against this,
-/// never against what the row predicts. Stake dividends are not pay for serving and are not
-/// included (under null consensus every staked UID receives them). A hotkey appears at most once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Alpha, in rao (10^-9 alpha): what the chain credits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct AlphaRao(u64);
+
+impl AlphaRao {
+    pub const ZERO: Self = Self(0);
+    pub const fn new(rao: u64) -> Self {
+        Self(rao)
+    }
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// What the chain actually paid for serving, per hotkey. Settlement is against this, never
+/// against what the row predicts. Stake dividends are not pay for serving and are not included
+/// (under null consensus every staked UID receives them). A hotkey appears at most once (T8).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credited {
-    pub epoch: EpochId,
-    pub per_miner: Vec<(Hotkey, u64)>,
-    pub burned_alpha_rao: u64,
+    epoch: EpochId,
+    /// Sorted by hotkey, no hotkey twice.
+    per_miner: Vec<(Hotkey, AlphaRao)>,
+    burned: AlphaRao,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CreditedError {
+    #[error("more credits than a summary has lines")]
+    TooMany,
+    #[error("a hotkey is credited twice")]
+    Duplicate,
+}
+
+impl Credited {
+    pub fn new(
+        epoch: EpochId,
+        mut per_miner: Vec<(Hotkey, AlphaRao)>,
+        burned: AlphaRao,
+    ) -> Result<Self, CreditedError> {
+        if per_miner.len() > SUMMARY_LINES_MAX {
+            return Err(CreditedError::TooMany);
+        }
+        per_miner.sort_unstable_by_key(|(hotkey, _)| *hotkey);
+        if per_miner.windows(2).any(|w| w.first().map(|a| a.0) == w.last().map(|b| b.0)) {
+            return Err(CreditedError::Duplicate);
+        }
+        debug_assert!(per_miner.is_sorted_by(|a, b| a.0 < b.0));
+        Ok(Self { epoch, per_miner, burned })
+    }
+    pub const fn epoch(&self) -> EpochId {
+        self.epoch
+    }
+    pub fn per_miner(&self) -> &[(Hotkey, AlphaRao)] {
+        &self.per_miner
+    }
+    pub const fn burned(&self) -> AlphaRao {
+        self.burned
+    }
+    /// What one hotkey was credited: zero when it was not.
+    pub fn of(&self, hotkey: &Hotkey) -> AlphaRao {
+        debug_assert!(self.per_miner.is_sorted_by(|a, b| a.0 < b.0), "search needs order");
+        let found = self.per_miner.binary_search_by_key(hotkey, |(h, _)| *h);
+        found.ok().and_then(|at| self.per_miner.get(at)).map_or(AlphaRao::ZERO, |(_, r)| *r)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -448,6 +841,107 @@ mod tests {
         let row = WeightRow::new(vec![(u(9), 100), (u(3), 0), (u(2), 35)], (u(0), 65_400)).unwrap();
         assert_eq!(row.entries(), &[(u(2), 35), (u(9), 100)], "sorted, zero weights dropped");
         assert_eq!(WeightRow::all_burn(ConsensusMode::Null, u(0)).burn(), (u(0), 65_535));
+    }
+
+    fn summary() -> EpochSummary {
+        use crate::ids::{Block, Network};
+        use crate::units::TokenCounts;
+        let epoch = |start| {
+            EpochId::new(
+                Network::Local,
+                Netuid::new(46),
+                Block::new(start),
+                Block::new(start + 359),
+            )
+            .unwrap()
+        };
+        let line = |uid: u16, key: u8| MinerLine {
+            hotkey: Hotkey::from_public_key([key; 32]),
+            uid: Uid::new(uid),
+            standing: Standing::Payable,
+            balance_before: Owed::new(Units::new(5)),
+            owed: Owed::new(Units::new(u64::MAX - 5)),
+            claim: Owed::new(Units::new(u64::MAX)),
+            weight: 100,
+            models: vec![ModelLine {
+                model: Model::DeepSeekV41Flash,
+                rate: RateVersion::new(1),
+                requests: 3,
+                tokens: Tokens::new(TokenCounts {
+                    prompt: 10,
+                    cached: 2,
+                    completion: 7,
+                    reasoning: 0,
+                })
+                .unwrap(),
+                owed: Owed::new(Units::new(u64::MAX - 5)),
+            }],
+        };
+        EpochSummary {
+            claim_epoch: epoch(0),
+            pay_epoch: epoch(360),
+            mode: ConsensusMode::Yuma,
+            previous: [0xab; 32],
+            watermarks: Watermarks::new(10, 20).unwrap(),
+            pool: Pool::new(PoolInputs {
+                alpha_rao: 147_600_000_000,
+                units_per_alpha: 4_544_000_000,
+            }),
+            burn_uid: Uid::new(0),
+            burn_weight: 65_535,
+            top_ups: vec![TopUp {
+                hotkey: Hotkey::from_public_key([1; 32]),
+                amount: Owed::new(Units::new(2)),
+            }],
+            miners: vec![line(1, 9), line(2, 3)],
+        }
+    }
+
+    #[test]
+    fn a_summary_round_trips_through_its_one_spelling() {
+        let s = summary();
+        let bytes = s.to_bytes();
+        assert_eq!(EpochSummary::parse(&bytes), Ok(s));
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\"claim\":\"18446744073709551615\""), "amounts are strings");
+        let spaced = text.replacen(':', ": ", 1);
+        assert_eq!(EpochSummary::parse(spaced.as_bytes()), Err(SummaryBytesError::NotCanonical));
+        let padded = text.replacen("\"to_seq\":\"20\"", "\"to_seq\":\"020\"", 1);
+        assert_eq!(EpochSummary::parse(padded.as_bytes()), Err(SummaryBytesError::Malformed));
+        let extra = text.replacen('{', "{\"x\":1,", 1);
+        assert_eq!(EpochSummary::parse(extra.as_bytes()), Err(SummaryBytesError::Malformed));
+    }
+
+    #[test]
+    fn a_summary_out_of_shape_is_refused() {
+        let mut s = summary();
+        s.miners.swap(0, 1);
+        assert_eq!(EpochSummary::parse(&s.to_bytes()), Err(SummaryBytesError::Order));
+        let mut s = summary();
+        s.pay_epoch = s.claim_epoch;
+        assert_eq!(EpochSummary::parse(&s.to_bytes()), Err(SummaryBytesError::PayEpoch));
+        // Paid two epochs later, one skipped: refused too (N is paid in N+1).
+        let mut s = summary();
+        let next = s.pay_epoch;
+        s.pay_epoch = EpochId::new(
+            next.network(),
+            next.netuid(),
+            crate::ids::Block::new(next.end().get() + 1),
+            crate::ids::Block::new(next.end().get() + 360),
+        )
+        .unwrap();
+        assert!(
+            s.pay_epoch.follows(&s.claim_epoch) && !s.pay_epoch.immediately_follows(&s.claim_epoch)
+        );
+        assert_eq!(EpochSummary::parse(&s.to_bytes()), Err(SummaryBytesError::PayEpoch));
+        assert_eq!(Watermarks::new(21, 20), None);
+        let h = Hotkey::from_public_key([4; 32]);
+        let twice = Credited::new(
+            summary().claim_epoch,
+            vec![(h, AlphaRao::new(1)), (h, AlphaRao::new(2))],
+            AlphaRao::ZERO,
+        );
+        assert_eq!(twice, Err(CreditedError::Duplicate));
     }
 
     #[test]
