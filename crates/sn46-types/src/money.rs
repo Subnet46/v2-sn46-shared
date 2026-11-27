@@ -47,6 +47,9 @@ pub struct HeldTerms {
     amount: Charge,
     rate: RateCard,
     funding: Funding,
+    /// The wallet's number for this hold, unique on one router: two holds for one request id are
+    /// told apart by it (G4). 0 until a wallet issues it.
+    issue: u64,
 }
 
 impl HeldTerms {
@@ -57,7 +60,15 @@ impl HeldTerms {
         rate: RateCard,
         funding: Funding,
     ) -> Self {
-        Self { request, caller, amount, rate, funding }
+        Self { request, caller, amount, rate, funding, issue: 0 }
+    }
+    /// The same terms with the wallet's issue number.
+    #[must_use]
+    pub const fn issued(self, issue: u64) -> Self {
+        Self { issue, ..self }
+    }
+    pub const fn issue(&self) -> u64 {
+        self.issue
     }
     pub const fn request(&self) -> RequestId {
         self.request
