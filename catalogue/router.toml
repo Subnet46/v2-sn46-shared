@@ -1,0 +1,250 @@
+# Generated from sn46-log's event declarations for module "router". Do not edit:
+# change the events and regenerate (the test `catalogue_is_up_to_date` checks this file).
+
+[[rule]]
+starts = "router started"
+field = "event=Started"
+class = "ignore"
+
+[[rule]]
+starts = "router listening"
+field = "event=Listening"
+class = "ignore"
+
+[[rule]]
+starts = "router heartbeat"
+field = "event=Heartbeat"
+class = "ignore"
+
+[[rule]]
+starts = "table swapped"
+field = "event=TableSwapped"
+class = "ignore"
+
+[[rule]]
+starts = "configuration changed"
+field = "event=ConfigChanged"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "request admitted"
+field = "event=Admitted"
+class = "ignore"
+
+[[rule]]
+starts = "attempt started"
+field = "event=AttemptStarted"
+class = "ignore"
+
+[[rule]]
+starts = "slow reader disconnected"
+field = "event=SlowReaderCut"
+class = "routine"
+floor = 30
+
+[[rule]]
+starts = "stream stalled"
+field = "event=StreamStalled"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "provider rejected the request as invalid"
+field = "event=ClientFault"
+class = "routine"
+floor = 300
+
+[[rule]]
+starts = "request refused for credit"
+field = "event=NoCredit"
+class = "routine"
+floor = 300
+
+[[rule]]
+starts = "request with a bad key"
+field = "event=BadKey"
+class = "routine"
+floor = 600
+
+[[rule]]
+starts = "orphan holds released"
+field = "event=OrphanHoldsReleased"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "request task panicked"
+field = "event=TaskPanicked"
+class = "serious"
+severity = "critical"
+check = "task_panic"
+
+[[rule]]
+starts = "router draining"
+field = "event=Draining"
+class = "ignore"
+
+[[rule]]
+starts = "drain deadline cut streams"
+field = "event=DrainCut"
+class = "serious"
+severity = "warning"
+check = "deploy_cut_streams"
+
+[[rule]]
+starts = "attempt failed before output"
+field = "event=AttemptFailed"
+class = "routine"
+floor = 120
+
+[[rule]]
+starts = "request not served"
+field = "event=NotServed"
+class = "routine"
+floor = 30
+
+[[rule]]
+starts = "stream interrupted after output"
+field = "event=Interrupted"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "slot cooled down"
+field = "event=SlotCooled"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "slot recovered"
+field = "event=SlotRecovered"
+class = "ignore"
+
+[[rule]]
+starts = "no slot has capacity"
+field = "event=NoCapacity"
+class = "routine"
+floor = 30
+
+[[rule]]
+starts = "request refused at the cap"
+field = "event=Refused"
+class = "routine"
+floor = 600
+
+[[rule]]
+starts = "provider ran the wrong serving mode"
+field = "event=WrongMode"
+class = "serious"
+severity = "warning"
+check = "wrong_serving_mode"
+
+[[rule]]
+starts = "provider token count differs from ours"
+field = "event=CountMismatch"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "provider reported a different model"
+field = "event=ModelMismatch"
+class = "serious"
+severity = "warning"
+check = "model_mismatch"
+
+[[rule]]
+starts = "hold was smaller than the charge"
+field = "event=HoldShortfall"
+class = "serious"
+severity = "warning"
+check = "hold_shortfall"
+
+[[rule]]
+starts = "miner paid at our cost"
+field = "event=PaidByUs"
+class = "routine"
+floor = 10
+
+[[rule]]
+starts = "money store failed"
+field = "event=MoneyStoreFailed"
+class = "serious"
+severity = "critical"
+check = "money_store"
+
+[[rule]]
+starts = "ledger batch written"
+field = "event=LedgerFlushed"
+class = "ignore"
+
+[[rule]]
+starts = "log lines dropped"
+field = "event=LogDropped"
+class = "serious"
+severity = "warning"
+check = "log_dropped"
+
+[[rule]]
+starts = "control heartbeat"
+field = "event=ControlHeartbeat"
+class = "ignore"
+
+[[rule]]
+starts = "canary ran"
+field = "event=Canary"
+class = "ignore"
+
+[[rule]]
+starts = "canary failed"
+field = "event=CanaryFailed"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "proxy attested"
+field = "event=Attested"
+class = "ignore"
+
+[[rule]]
+starts = "proxy failed attestation"
+field = "event=AttestationFailed"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "proxy identity changed"
+field = "event=IdentityChanged"
+class = "routine"
+floor = 40
+
+[[rule]]
+starts = "attestation collateral is stale"
+field = "event=CollateralStale"
+class = "serious"
+severity = "warning"
+check = "attestation_collateral"
+
+[[rule]]
+starts = "miner registered"
+field = "event=Registered"
+class = "ignore"
+
+[[rule]]
+starts = "registration refused"
+field = "event=RegistrationRefused"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "slot rejected at probe"
+field = "event=SlotRejected"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "payee hotkey belongs to the owner coldkey"
+field = "event=PayeeOwnedByOwner"
+class = "serious"
+severity = "critical"
+check = "payee_ownership"

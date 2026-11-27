@@ -1,0 +1,161 @@
+//! Gaps the corner-case hunts found in this crate, each now closed. One test per gap, named for
+//! what broke.
+
+use sn46_types::attest::{ENVELOPE_LEN, Envelope, EnvelopeError};
+use sn46_types::epoch::{ConsensusMode, Pool, PoolInputs, RowError, RowShape, WeightRow};
+use sn46_types::ids::{EpochId, Model, Provider, Uid, UnixMillis};
+use sn46_types::request::{AffinityKey, OutputLimit};
+use sn46_types::routing::AdmissionLimits;
+use sn46_types::units::{CustomerSide, Rate, RateCard};
+
+fn uid(n: u16) -> Uid {
+    Uid::new(n)
+}
+
+#[test]
+fn an_output_limit_read_from_outside_obeys_its_range() {
+    assert!(
+        serde_json::from_str::<OutputLimit>(r#"{"tokens":4000000000,"defaulted":false}"#).is_err()
+    );
+    assert!(serde_json::from_str::<OutputLimit>(r#"{"tokens":0,"defaulted":false}"#).is_err());
+    assert!(serde_json::from_str::<OutputLimit>(r#"{"tokens":65537,"defaulted":true}"#).is_err());
+    let limit: OutputLimit = serde_json::from_str(r#"{"tokens":65536,"defaulted":true}"#).unwrap();
+    assert_eq!((limit.tokens(), limit.defaulted()), (65_536, true));
+    assert_eq!(serde_json::to_string(&limit).unwrap(), r#"{"tokens":65536,"defaulted":true}"#);
+    assert!(OutputLimit::new(1, false).is_ok());
+    assert!(OutputLimit::new(0, false).is_err());
+}
+
+#[test]
+fn an_envelope_with_an_impossible_output_limit_does_not_decode() {
+    let mut bytes = [0u8; ENVELOPE_LEN];
+    bytes[0..3].copy_from_slice(b"E1\x01");
+    bytes[3] = 1; // attempt
+    bytes[5] = 1; // slot
+    for (limit, ok) in
+        [(0u32, false), (1, true), (65_536, true), (65_537, false), (u32::MAX, false)]
+    {
+        bytes[8..12].copy_from_slice(&limit.to_be_bytes());
+        let decoded = Envelope::from_bytes(&bytes);
+        assert_eq!(decoded.is_ok(), ok, "limit {limit}");
+        if !ok {
+            assert_eq!(decoded, Err(EnvelopeError::Malformed));
+        }
+    }
+}
+
+#[test]
+fn a_yuma_row_is_stored_in_the_shape_the_chain_keeps() {
+    // Claims 600,000 + 300,000 of a pool of 1,000,000: the largest entry is 65,535 and the row does
+    // not sum to it.
+    let entries = vec![(uid(1), 65_535), (uid(2), 32_767)];
+    assert_eq!(
+        WeightRow::new(entries.clone(), (uid(0), 10_923)),
+        Err(RowError::Sum),
+        "not a raw row"
+    );
+    let row = WeightRow::for_mode(ConsensusMode::Yuma, entries, (uid(0), 10_923)).unwrap();
+    assert_eq!(row.shape(), RowShape::MaxIsFull);
+    // A row that sums to 65,535 but whose largest entry is smaller would be rescaled by Yuma:
+    // refused there.
+    let raw = vec![(uid(1), 20_000), (uid(2), 20_000)];
+    assert_eq!(
+        WeightRow::for_mode(ConsensusMode::Yuma, raw.clone(), (uid(0), 25_535)),
+        Err(RowError::Sum)
+    );
+    assert!(WeightRow::for_mode(ConsensusMode::Null, raw, (uid(0), 25_535)).is_ok());
+    // The dead-man row is valid in both modes.
+    let burn = WeightRow::all_burn(uid(0));
+    assert_eq!(
+        WeightRow::for_mode(ConsensusMode::Yuma, vec![], (uid(0), u16::MAX)).unwrap().burn(),
+        burn.burn()
+    );
+}
+
+#[test]
+fn rows_pools_rates_and_epochs_read_from_outside_are_validated() {
+    assert!(
+        serde_json::from_str::<WeightRow>(r#"{"entries":[],"burn":[0,0],"shape":"SumsToFull"}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<WeightRow>(
+            r#"{"entries":[[5,0],[5,9],[0,1]],"burn":[0,7],"shape":"SumsToFull"}"#
+        )
+        .is_err()
+    );
+    let row = WeightRow::new(vec![(uid(3), 5)], (uid(0), 65_530)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WeightRow>(&serde_json::to_string(&row).unwrap()).unwrap(),
+        row
+    );
+
+    // A pool's value is always recomputed from its inputs; a stored `value` is not even read.
+    let pool: Pool =
+        serde_json::from_str(r#"{"alpha_rao":1000000000,"units_per_alpha":5}"#).unwrap();
+    assert_eq!(pool.value().get(), 5);
+    assert!(
+        serde_json::from_str::<Pool>(
+            r#"{"alpha_rao":2000000000,"units_per_alpha":18446744073709551615}"#
+        )
+        .is_err()
+    );
+    assert!(
+        Pool::try_new(PoolInputs { alpha_rao: 2_000_000_000, units_per_alpha: u64::MAX }).is_err()
+    );
+    assert!(
+        Pool::try_new(PoolInputs { alpha_rao: 147_600_000_000, units_per_alpha: 4_544_000_000 })
+            .is_ok()
+    );
+
+    assert!(
+        serde_json::from_str::<Rate<CustomerSide>>(
+            r#"{"prompt":1,"cached":99999999999,"completion":1}"#
+        )
+        .is_err()
+    );
+    let card = r#"{"version":1,"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","price":{"prompt":1,"cached":1,"completion":1},"payout":{"prompt":5,"cached":1,"completion":1}}"#;
+    assert!(serde_json::from_str::<RateCard>(card).is_err(), "payout above price");
+    assert!(
+        serde_json::from_str::<RateCard>(&card.replace(r#""prompt":5"#, r#""prompt":1"#)).is_ok()
+    );
+
+    assert!(
+        serde_json::from_str::<EpochId>(r#"{"network":"local","netuid":46,"start":10,"end":3}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EpochId>(r#"{"network":"local","netuid":46,"start":3,"end":10}"#)
+            .is_ok()
+    );
+}
+
+#[test]
+fn limits_of_zero_are_refused_and_small_helpers_exist() {
+    let ok = AdmissionLimits {
+        global_in_flight: 1,
+        per_customer_in_flight: 1,
+        max_attempts: 1,
+        first_token_timeout_ms: 1,
+        write_timeout_ms: 1,
+        drain_secs: 1,
+    };
+    assert!(ok.validate().is_ok());
+    assert!(AdmissionLimits { max_attempts: 0, ..ok }.validate().is_err());
+    assert!(AdmissionLimits { drain_secs: 0, ..ok }.validate().is_err());
+
+    assert_eq!(AffinityKey::from_hash(7).get(), 7);
+    let t = UnixMillis::new(u64::MAX - 5);
+    assert_eq!(t.saturating_add_millis(100).get(), u64::MAX);
+    assert_eq!(
+        UnixMillis::new(5).saturating_since(UnixMillis::new(9)),
+        0,
+        "a clock that stepped back"
+    );
+    assert_eq!(UnixMillis::new(9_999).to_secs().get(), 9);
+    for provider in Provider::ALL {
+        assert_eq!(Provider::from_code(provider.code()), Some(provider));
+    }
+    assert_eq!(Provider::from_code(0), None);
+    assert_eq!(Model::from_code(Model::DeepSeekV41Flash.code()), Some(Model::DeepSeekV41Flash));
+}

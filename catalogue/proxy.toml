@@ -1,0 +1,37 @@
+# Generated from sn46-log's event declarations for module "proxy". Do not edit:
+# change the events and regenerate (the test `catalogue_is_up_to_date` checks this file).
+
+[[rule]]
+starts = "proxy started"
+field = "event=Started"
+class = "ignore"
+
+[[rule]]
+starts = "proxy heartbeat"
+field = "event=ProxyHeartbeat"
+class = "ignore"
+
+[[rule]]
+starts = "envelope refused"
+field = "event=EnvelopeRefused"
+class = "routine"
+floor = 30
+
+[[rule]]
+starts = "provider refused the key"
+field = "event=KeyRefused"
+class = "serious"
+severity = "warning"
+check = "provider_key"
+
+[[rule]]
+starts = "provider error"
+field = "event=ProviderError"
+class = "routine"
+floor = 120
+
+[[rule]]
+starts = "provider stream cut"
+field = "event=ProviderCut"
+class = "routine"
+floor = 60

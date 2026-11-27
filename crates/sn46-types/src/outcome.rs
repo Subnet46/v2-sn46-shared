@@ -1,0 +1,272 @@
+//! How a request ended, and who pays. This file is the money rulebook; everything else follows it.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{AttemptNo, Provider, RequestId, SlotId};
+use crate::money::{Hold, Settled};
+use crate::units::{Amount, CountSource, Tokens};
+
+/// Whose failure broke a stream after output had begun.
+/// Decision ("depends why it failed"): miner side means provider error, proxy death, key out of
+/// credit or rate-limited mid-answer. A dropped proxy connection counts as the miner's unless the
+/// router itself was at fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FaultSide {
+    Miner,
+    Router,
+}
+
+/// How a request that produced output ended. Each variant carries exactly the counts that exist for
+/// it, so a completed request cannot be recorded without the provider's usage and a cut one cannot
+/// pretend to have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Served {
+    /// The whole answer was delivered and the provider reported usage. `ours` is our own count for
+    /// the cross-check (decision: keep both, bill by the provider's).
+    Completed { provider: Tokens, ours: Option<Tokens> },
+    /// The whole answer was delivered but no usage block arrived: our count is all there is.
+    CompletedUncounted { ours: Tokens },
+    /// The customer went away after output began. The upstream call was cancelled.
+    Cancelled { delivered: Tokens },
+    /// Output began, then the stream broke. Never retried on another slot: that would splice two
+    /// answers. The customer got an explicit `stream_interrupted` event.
+    Interrupted { side: FaultSide, delivered: Tokens },
+}
+
+impl Served {
+    /// The counts money is computed from, and whose they are.
+    pub const fn billed(&self) -> (Tokens, CountSource) {
+        match *self {
+            Self::Completed { provider, .. } => (provider, CountSource::Provider),
+            Self::CompletedUncounted { ours } => (ours, CountSource::Ours),
+            Self::Cancelled { delivered } | Self::Interrupted { delivered, .. } => {
+                (delivered, CountSource::Ours)
+            }
+        }
+    }
+
+    /// Decisions: the customer pays for a completed answer and for what was generated before they
+    /// cancelled; never for a stream that broke on our side or the miner's.
+    pub const fn charges_customer(&self) -> bool {
+        !matches!(self, Self::Interrupted { .. })
+    }
+
+    /// Decisions: a miner who served is paid whatever funded the request (free credit and refunds
+    /// are on us). A miner is not paid for a stream its own side broke; if the router broke it,
+    /// we cover the miner.
+    pub const fn pays_miner(&self) -> bool {
+        !matches!(self, Self::Interrupted { side: FaultSide::Miner, .. })
+    }
+
+    /// The miner is paid with no customer charge behind it: this one is on us.
+    pub const fn on_us(&self) -> bool {
+        self.pays_miner() && !self.charges_customer()
+    }
+}
+
+/// Everything needed to close a served request, with the hold it closes inside it. Building one
+/// consumes the [`Hold`]; [`crate::money::Wallets::settle`] consumes the settlement. Written with
+/// the charge, the usage row and the miner's claim in ONE transaction (experiment D).
+///
+/// A request that never produced output is not a settlement: its hold is released.
+#[derive(Debug)]
+pub struct Settlement {
+    hold: Hold,
+    slot: SlotId,
+    provider: Provider,
+    served: Served,
+}
+
+impl Settlement {
+    pub fn new(hold: Hold, slot: SlotId, provider: Provider, served: Served) -> Self {
+        Self { hold, slot, provider, served }
+    }
+    pub const fn hold(&self) -> &Hold {
+        &self.hold
+    }
+    pub const fn request(&self) -> RequestId {
+        self.hold.request()
+    }
+    pub const fn slot(&self) -> SlotId {
+        self.slot
+    }
+    pub const fn provider(&self) -> Provider {
+        self.provider
+    }
+    pub const fn served(&self) -> &Served {
+        &self.served
+    }
+
+    /// The whole money rule in one place, pure, so every `Wallets` implementation computes the same
+    /// numbers.
+    pub fn compute(&self) -> Settled {
+        let (tokens, _) = self.served.billed();
+        let rate = self.hold.rate();
+        let held = self.hold.amount();
+        let priced =
+            if self.served.charges_customer() { rate.price().priced(tokens) } else { Amount::ZERO };
+        let charged = priced.min(held);
+        let shortfall = priced.checked_sub(charged).unwrap_or(Amount::ZERO);
+        let owed =
+            if self.served.pays_miner() { rate.payout().priced(tokens) } else { Amount::ZERO };
+        let settled = Settled { priced, charged, shortfall, owed, fresh: true };
+        settled.debug_check(held);
+        // The decisions, restated as checks.
+        if !self.served.charges_customer() {
+            debug_assert_eq!(settled.charged, Amount::ZERO, "a broken stream is never charged");
+        }
+        if !self.served.pays_miner() {
+            debug_assert_eq!(
+                settled.owed,
+                Amount::ZERO,
+                "a miner is not paid for a stream it broke"
+            );
+        }
+        if self.served.charges_customer() {
+            debug_assert!(owed.units() <= priced.units(), "payout rate never exceeds the price");
+        }
+        settled
+    }
+}
+
+/// Why one attempt did not produce output. Decides what happens to the slot and whether the next
+/// slot is tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptFailure {
+    /// A 429. Park the slot for `retry_after_secs`, or a default when the provider sends none
+    /// (experiment E).
+    Busy { retry_after_secs: Option<u32> },
+    /// 5xx, a 200 carrying an error, a stream that ended before the first token, an unreachable
+    /// proxy.
+    Unavailable,
+    /// The miner's provider account is out of credit. Park the slot longer and tell the miner.
+    AccountRefused,
+    /// No response headers or first token in time (a real 429 took 17 s to arrive).
+    Timeout,
+    /// The proxy's TLS key no longer matches the attested one: re-attest before any further use.
+    IdentityChanged,
+    /// The customer's request is at fault (a 4xx such as 413). Passed on; the slot is not blamed;
+    /// no retry.
+    ClientFault { status: u16 },
+}
+
+impl AttemptFailure {
+    pub const fn try_next_slot(&self) -> bool {
+        !matches!(self, Self::ClientFault { .. })
+    }
+    pub const fn blames_slot(&self) -> bool {
+        !matches!(self, Self::ClientFault { .. })
+    }
+}
+
+/// One line of the attempt log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    pub request: RequestId,
+    pub attempt: AttemptNo,
+    pub slot: SlotId,
+    pub failure: Option<AttemptFailure>,
+    pub first_token_micros: Option<u64>,
+    /// The provider answered with a different model id than the one asked for.
+    pub model_mismatch: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{CustomerId, Hotkey, KeyId, Model, RateVersion, SlotNo};
+    use crate::money::Funding;
+    use crate::request::Caller;
+    use crate::units::{PerToken, TokenCounts};
+    use crate::units::{Rate, RateCard, Units};
+
+    fn hold(amount: u64, funding: Funding) -> Hold {
+        let card = RateCard::new(
+            RateVersion::new(1),
+            Model::DeepSeekV41Flash,
+            Rate::new(PerToken { prompt: 3_300, cached: 66, completion: 13_200 }).unwrap(),
+            Rate::new(PerToken { prompt: 3_000, cached: 60, completion: 12_000 }).unwrap(),
+        )
+        .unwrap();
+        Hold::issued_by_wallet(
+            RequestId::from_random(9),
+            Caller { customer: CustomerId::new(1), key: KeyId::new(1) },
+            Amount::new(Units::new(amount)),
+            card,
+            funding,
+        )
+    }
+    fn slot() -> SlotId {
+        SlotId { hotkey: Hotkey::from_public_key([7; 32]), no: SlotNo::new(1).unwrap() }
+    }
+    fn t(prompt: u64, completion: u64) -> Tokens {
+        Tokens::new(TokenCounts { prompt: prompt, cached: 0, completion: completion, reasoning: 0 })
+            .unwrap()
+    }
+    fn settle(served: Served, held: u64, funding: Funding) -> (u64, u64, u64) {
+        let s = Settlement::new(hold(held, funding), slot(), Provider::DeepInfra, served).compute();
+        (s.charged.units().get(), s.owed.units().get(), s.shortfall.units().get())
+    }
+
+    #[test]
+    fn the_money_rules() {
+        let tok = t(1_000, 500);
+        let (price, pay) = (1_000 * 3_300 + 500 * 13_200, 1_000 * 3_000 + 500 * 12_000);
+        let big = 1_000_000_000;
+        // completed: customer pays, miner paid
+        assert_eq!(
+            settle(Served::Completed { provider: tok, ours: None }, big, Funding::Cash),
+            (price, pay, 0)
+        );
+        // cancelled: customer pays for what was generated, miner paid
+        assert_eq!(
+            settle(Served::Cancelled { delivered: tok }, big, Funding::Cash),
+            (price, pay, 0)
+        );
+        // broke on the miner's side: nobody pays, nobody is paid
+        assert_eq!(
+            settle(
+                Served::Interrupted { side: FaultSide::Miner, delivered: tok },
+                big,
+                Funding::Cash
+            ),
+            (0, 0, 0)
+        );
+        // broke on our side: customer not charged, miner paid by us
+        assert_eq!(
+            settle(
+                Served::Interrupted { side: FaultSide::Router, delivered: tok },
+                big,
+                Funding::Cash
+            ),
+            (0, pay, 0)
+        );
+        assert!(Served::Interrupted { side: FaultSide::Router, delivered: tok }.on_us());
+        // free credit is on us: the miner is paid the same
+        assert_eq!(
+            settle(Served::Completed { provider: tok, ours: None }, big, Funding::Promo),
+            (price, pay, 0)
+        );
+        // a hold that was too small: charge what was held, record the shortfall, the miner is still
+        // paid in full
+        assert_eq!(
+            settle(Served::Completed { provider: tok, ours: None }, 1_000, Funding::Cash),
+            (1_000, pay, price - 1_000)
+        );
+    }
+
+    #[test]
+    fn the_provider_count_bills_when_both_exist() {
+        let s = Served::Completed { provider: t(38, 19), ours: Some(t(12, 3)) };
+        assert_eq!(s.billed(), (t(38, 19), CountSource::Provider));
+        assert_eq!(Served::CompletedUncounted { ours: t(12, 3) }.billed().1, CountSource::Ours);
+    }
+
+    #[test]
+    fn only_a_customer_fault_stops_the_retry_loop() {
+        assert!(AttemptFailure::Busy { retry_after_secs: None }.try_next_slot());
+        assert!(AttemptFailure::IdentityChanged.try_next_slot());
+        assert!(!AttemptFailure::ClientFault { status: 413 }.try_next_slot());
+        assert!(!AttemptFailure::ClientFault { status: 413 }.blames_slot());
+    }
+}

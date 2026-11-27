@@ -1,0 +1,85 @@
+# Generated from sn46-log's event declarations for module "signer". Do not edit:
+# change the events and regenerate (the test `catalogue_is_up_to_date` checks this file).
+
+[[rule]]
+starts = "signer heartbeat"
+field = "event=SignerHeartbeat"
+class = "ignore"
+
+[[rule]]
+starts = "epoch claimed"
+field = "event=Claimed"
+class = "ignore"
+
+[[rule]]
+starts = "weight row built"
+field = "event=RowBuilt"
+class = "ignore"
+
+[[rule]]
+starts = "transaction submitted"
+field = "event=Submitted"
+class = "ignore"
+
+[[rule]]
+starts = "miner credited"
+field = "event=Credited"
+class = "ignore"
+
+[[rule]]
+starts = "chain setting changed"
+field = "event=ChainSettingChanged"
+class = "serious"
+severity = "critical"
+check = "chain_setting"
+
+[[rule]]
+starts = "epoch closed"
+field = "event=Closed"
+class = "ignore"
+
+[[rule]]
+starts = "weights set"
+field = "event=WeightsSet"
+class = "ignore"
+
+[[rule]]
+starts = "pre-submit check failed"
+field = "event=CheckFailed"
+class = "serious"
+severity = "critical"
+check = "weights_check"
+
+[[rule]]
+starts = "weights did not land"
+field = "event=NotLanded"
+class = "serious"
+severity = "critical"
+check = "weights_landed"
+
+[[rule]]
+starts = "dead-man burn row submitted"
+field = "event=DeadManRow"
+class = "serious"
+severity = "critical"
+check = "dead_man_row"
+
+[[rule]]
+starts = "stake margin is low"
+field = "event=StakeMarginLow"
+class = "serious"
+severity = "critical"
+check = "stake_margin"
+
+[[rule]]
+starts = "credited emission differs from the row"
+field = "event=CreditMismatch"
+class = "serious"
+severity = "warning"
+check = "credit_mismatch"
+
+[[rule]]
+starts = "chain unavailable"
+field = "event=ChainUnavailable"
+class = "routine"
+floor = 20

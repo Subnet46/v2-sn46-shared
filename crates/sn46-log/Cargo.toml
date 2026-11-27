@@ -1,0 +1,17 @@
+[package]
+name = "sn46-log"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "DRAFT: typed, closed-catalogue logging for every SN46 v2 service, in the line format sn46-watcher reads."
+
+[lints]
+workspace = true
+
+[dependencies]
+sn46-types = { path = "../sn46-types" }
+
+[dev-dependencies]
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"

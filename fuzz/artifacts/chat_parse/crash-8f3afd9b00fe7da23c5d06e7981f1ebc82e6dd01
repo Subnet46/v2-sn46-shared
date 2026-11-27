@@ -1,0 +1,1 @@
+{"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","stream":true,"max_tokens":64,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}]}
