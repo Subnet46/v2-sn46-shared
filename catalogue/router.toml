@@ -186,6 +186,75 @@ severity = "warning"
 check = "log_dropped"
 
 [[rule]]
+starts = "customer went away before output"
+field = "event=CustomerGone"
+class = "routine"
+floor = 600
+
+[[rule]]
+starts = "request ended while its hold was being taken"
+field = "event=HoldAbandoned"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "stray hold released"
+field = "event=StrayHold"
+class = "serious"
+severity = "warning"
+check = "stray_hold"
+
+[[rule]]
+starts = "provider reported impossible token counts"
+field = "event=ImpossibleUsage"
+class = "routine"
+floor = 10
+
+[[rule]]
+starts = "complete answer with no bytes"
+field = "event=EmptyAnswer"
+class = "routine"
+floor = 10
+
+[[rule]]
+starts = "too much sent before the first token"
+field = "event=PendingOverflow"
+class = "routine"
+floor = 10
+
+[[rule]]
+starts = "stream longer than any answer"
+field = "event=AnswerTooLong"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "request id settled twice"
+field = "event=SettledTwice"
+class = "serious"
+severity = "critical"
+check = "settled_twice"
+
+[[rule]]
+starts = "settlement differs from the computed one"
+field = "event=SettleMismatch"
+class = "serious"
+severity = "critical"
+check = "settle_mismatch"
+
+[[rule]]
+starts = "request ended before the wallet answered"
+field = "event=CloseUnconfirmed"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "answer delivered without a report"
+field = "event=ReportMissing"
+class = "routine"
+floor = 20
+
+[[rule]]
 starts = "control heartbeat"
 field = "event=ControlHeartbeat"
 class = "ignore"

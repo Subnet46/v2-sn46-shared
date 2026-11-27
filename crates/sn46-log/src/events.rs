@@ -159,6 +159,58 @@ events! {
         LogDropped {
             lines: u64,
         } => Error, "log lines dropped", serious(Severity::Warning, "log_dropped"), 1;
+        // The request lifecycle, from the flow machine (G14).
+
+        /// The customer went away before any output.
+        CustomerGone {
+            rid: RequestId, stage: &'static str,
+        } => Info, "customer went away before output", routine(600), 50;
+        /// The request ended while its hold was still being taken. The flow then asks the wallet
+        /// to abandon the hold (`Action::AbandonHold`), which frees it at once.
+        HoldAbandoned {
+            rid: RequestId,
+        } => Warn, "request ended while its hold was being taken", routine(5), 5;
+        /// A hold arrived that this request could not use: wrong request, or a second one.
+        StrayHold {
+            rid: RequestId, held_for: RequestId,
+        } => Error, "stray hold released", serious(Severity::Warning, "stray_hold"), 5;
+        /// The provider's usage block was impossible; our own count was billed.
+        ImpossibleUsage {
+            rid: RequestId, slot: SlotId, provider: Provider, prompt: u64, cached: u64,
+            completion: u64, reasoning: u64,
+        } => Warn, "provider reported impossible token counts", routine(10), 5;
+        /// A stream was reported complete although nothing reached the customer.
+        EmptyAnswer {
+            rid: RequestId, slot: SlotId, provider: Provider,
+        } => Warn, "complete answer with no bytes", routine(10), 5;
+        /// The upstream sent more before its first token than we hold back.
+        PendingOverflow {
+            rid: RequestId, slot: SlotId, provider: Provider, bytes: u64,
+        } => Warn, "too much sent before the first token", routine(10), 5;
+        /// A stream carried more bytes than any answer may: cut as the miner's fault.
+        AnswerTooLong {
+            rid: RequestId, slot: SlotId, provider: Provider, bytes: u64,
+        } => Warn, "stream longer than any answer", routine(5), 5;
+        /// The ledger had already settled this request id.
+        SettledTwice {
+            rid: RequestId,
+        } => Error, "request id settled twice", serious(Severity::Critical, "settled_twice"), 5;
+        /// The ledger's numbers differ from the ones computed here.
+        SettleMismatch {
+            rid: RequestId, computed_charged: u64, stored_charged: u64, computed_owed: u64,
+            stored_owed: u64,
+        } => Error,
+            "settlement differs from the computed one",
+            serious(Severity::Critical, "settle_mismatch"),
+            5;
+        /// The request ended before the wallet answered its settle or release.
+        CloseUnconfirmed {
+            rid: RequestId, op: &'static str,
+        } => Warn, "request ended before the wallet answered", routine(5), 5;
+        /// The whole answer reached the customer but no report followed: billed by our count.
+        ReportMissing {
+            rid: RequestId, slot: SlotId, provider: Provider,
+        } => Warn, "answer delivered without a report", routine(20), 5;
     }
 }
 
