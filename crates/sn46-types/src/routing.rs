@@ -17,6 +17,11 @@ pub enum SlotHealth {
     Cooling {
         until: UnixMillis,
     },
+    /// Half-open: one probe is out, and the slot is skipped until it answers or its deadline
+    /// passes (routing T2).
+    Probing {
+        until: UnixMillis,
+    },
     /// Taken out by us or by the miner; in-flight streams finish.
     Draining,
     /// The proxy's attestation no longer verifies or its identity changed.
@@ -27,7 +32,7 @@ impl SlotHealth {
     pub fn usable(&self, now: UnixMillis) -> bool {
         match self {
             Self::Healthy | Self::Suspect { .. } => true,
-            Self::Cooling { until } => *until <= now,
+            Self::Cooling { until } | Self::Probing { until } => *until <= now,
             Self::Draining | Self::Unattested => false,
         }
     }
@@ -48,6 +53,35 @@ pub struct SlotView {
     /// Slots known to share one provider-side limit (several keys on one account): a 429 on one
     /// cools all (experiment D: two such slots are one slot of capacity).
     pub limit_group: Option<u32>,
+    /// The proxy's group the slot belongs to, valid for that proxy's boot (P0 §3).
+    pub group: u16,
+    /// The group's capacity as last learned (from the proxy under R1).
+    pub capacity: u32,
+    /// The speed factor the control plane published for this miner and provider (R2; T3).
+    pub speed: SpeedStep,
+}
+
+/// A speed factor in the coarse steps the control plane publishes (R2, P0 §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SpeedStep {
+    Half,
+    ThreeQuarters,
+    One,
+    OneAndAQuarter,
+    OneAndAHalf,
+}
+
+impl SpeedStep {
+    /// The factor in thousandths.
+    pub const fn permille(self) -> u32 {
+        match self {
+            Self::Half => 500,
+            Self::ThreeQuarters => 750,
+            Self::One => 1_000,
+            Self::OneAndAQuarter => 1_250,
+            Self::OneAndAHalf => 1_500,
+        }
+    }
 }
 
 /// What is being routed.
