@@ -9,6 +9,8 @@ description = "DRAFT: typed, closed-catalogue logging for every SN46 v2 service,
 workspace = true
 
 [dependencies]
+# ProxyTimings travels in the proxy's `sn46-meta` report (P0 §2).
+serde = { version = "1", features = ["derive"] }
 sn46-types = { path = "../sn46-types" }
 
 [dev-dependencies]

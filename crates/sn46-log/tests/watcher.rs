@@ -128,6 +128,7 @@ fn trace() -> Trace {
         ended_micros: 17_001_960,
         failure: Some(AttemptFailure::Timeout),
         reused_connection: true,
+        hedge: false,
         proxy: None,
     });
     t.attempt(AttemptMark {
@@ -138,6 +139,7 @@ fn trace() -> Trace {
         ended_micros: 17_432_100,
         failure: None,
         reused_connection: false,
+        hedge: true,
         proxy: Some(ProxyTimings {
             verified_micros: 120,
             connected_micros: 38_000,
@@ -145,6 +147,8 @@ fn trace() -> Trace {
             first_token_micros: 429_000,
             provider_status: 200,
             reused_connection: false,
+            ttft_ms: 429,
+            tokens_per_sec: 88,
         }),
     });
     t
@@ -348,13 +352,14 @@ fn the_access_line_keeps_the_relay_prefix_relay_usage_reads() {
         max_tokens: 64,
         funding: Some("cash"),
         build: "v2.0.1+abc1234",
+        hedge: sn46_log::access::Hedge::HedgeWon,
         trace: trace(),
     };
     let mut l = String::new();
     a.line(&mut l);
     assert_eq!(
         l,
-        "2026-11-19T19:48:04.123Z 200 2.346 ttfb=0.432 up=200 in=153 out=9001 k=1 pt=120 ct=8 \"POST /v1/chat/completions\" via=cheaperinference rid=req_123456789abcdef01122334455667788 copies=2 won=- end=completed served=1 hdr=0.432 reason=- slot=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3 cached=100 charged=178200 owed=162000 counted=provider reasoning=0 our_pt=119 our_ct=8 body=deadbeef stream=1 max=64 funding=cash build=v2.0.1+abc1234 t_body=180 t_auth=195 t_parse=240 t_hold=1900 t_route=1950 t_first=432100 t_last=2345600 t_settle=- ev=210 gap=91000 usable=8 skipped=1 load=412 a1=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3/deepinfra/1960/-/17001960/timeout/warm a2=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3/cheaperinference/17001990/17400000/17432100/ok/cold/p:120:38000:390000:429000:200:cold"
+        "2026-11-19T19:48:04.123Z 200 2.346 ttfb=0.432 up=200 in=153 out=9001 k=1 pt=120 ct=8 \"POST /v1/chat/completions\" via=cheaperinference rid=req_123456789abcdef01122334455667788 copies=2 won=- end=completed served=1 hdr=0.432 reason=- slot=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3 cached=100 charged=178200 owed=162000 counted=provider reasoning=0 our_pt=119 our_ct=8 body=deadbeef stream=1 max=64 funding=cash build=v2.0.1+abc1234 hedge=hedge t_body=180 t_auth=195 t_parse=240 t_hold=1900 t_route=1950 t_first=432100 t_last=2345600 t_settle=- ev=210 gap=91000 usable=8 skipped=1 load=412 a1=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3/deepinfra/1960/-/17001960/timeout/warm a2=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3/cheaperinference/17001990/17400000/17432100/ok/cold/hedge/p:120:38000:390000:429000:200:cold:429:88"
     );
     // relay-usage's one regex: k, pt, ct and the request stay adjacent and in order
     let usage =
@@ -381,12 +386,13 @@ fn the_access_line_keeps_the_relay_prefix_relay_usage_reads() {
         our_prompt: None,
         our_completion: None,
         funding: None,
+        hedge: sn46_log::access::Hedge::None,
         trace: Trace::default(),
         ..a
     };
     let mut l = String::new();
     refused.line(&mut l);
-    assert!(l.contains(" ttfb=- up=- ") && l.contains(" pt= ct= ") && l.contains(" reason=overloaded_customer slot=- cached=- charged=- owed=- counted=- reasoning=- our_pt=- our_ct=- body=deadbeef stream=1 max=64 funding=- build=v2.0.1+abc1234 t_body=- t_auth=- t_parse=- t_hold=- t_route=- t_first=- t_last=- t_settle=- ev=0 gap=0 usable=0 skipped=0 load=0"), "{l}");
+    assert!(l.contains(" ttfb=- up=- ") && l.contains(" pt= ct= ") && l.contains(" reason=overloaded_customer slot=- cached=- charged=- owed=- counted=- reasoning=- our_pt=- our_ct=- body=deadbeef stream=1 max=64 funding=- build=v2.0.1+abc1234 hedge=- t_body=- t_auth=- t_parse=- t_hold=- t_route=- t_first=- t_last=- t_settle=- ev=0 gap=0 usable=0 skipped=0 load=0"), "{l}");
     assert!(l.ends_with("load=0"), "no attempts, no attempt fields: {l}");
 }
 

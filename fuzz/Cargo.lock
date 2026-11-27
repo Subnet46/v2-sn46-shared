@@ -255,6 +255,7 @@ dependencies = [
 name = "sn46-log"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "sn46-types",
 ]
 
