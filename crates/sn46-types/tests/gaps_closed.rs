@@ -161,3 +161,24 @@ fn limits_of_zero_are_refused_and_small_helpers_exist() {
     assert_eq!(Provider::from_code(0), None);
     assert_eq!(Model::from_code(Model::DeepSeekV41Flash.code()), Some(Model::DeepSeekV41Flash));
 }
+
+#[test]
+fn the_interrupted_error_has_no_whole_response_status() {
+    // G6: `Interrupted` only ever travels as an event inside a stream whose head said 200; as a
+    // whole response it has no status at all, so nobody can write it as one by mistake.
+    use sn46_types::error::PublicError;
+    assert_eq!(PublicError::Interrupted.status(), None);
+    assert_eq!(PublicError::Timeout.status(), Some(504));
+}
+
+#[test]
+fn a_customer_who_left_is_told_nothing_and_failures_on_our_side_blame_no_slot() {
+    // G5, G6.
+    use sn46_types::error::Failure;
+    use sn46_types::outcome::AttemptFailure;
+    assert_eq!(Failure::CustomerLeft.public(), None);
+    assert_eq!(Failure::CustomerLeft.label(), "customer_left");
+    assert!(!AttemptFailure::ByRouter.blames_slot() && AttemptFailure::ByRouter.try_next_slot());
+    assert!(!AttemptFailure::Abandoned.blames_slot() && !AttemptFailure::Abandoned.try_next_slot());
+    assert!(AttemptFailure::BrokeStream.blames_slot());
+}

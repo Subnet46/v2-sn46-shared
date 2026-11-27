@@ -166,14 +166,23 @@ pub enum AttemptFailure {
     /// The customer's request is at fault (a 4xx such as 413). Passed on; the slot is not blamed;
     /// no retry.
     ClientFault { status: u16 },
+    /// Broken on our side before output (the router's own fault). Not the slot's doing; the next
+    /// slot may be tried (G5).
+    ByRouter,
+    /// We dropped the attempt: the customer left, or we shut down. Not the slot's doing; nothing
+    /// is retried (G5).
+    Abandoned,
+    /// Output had begun, then the miner's side broke the stream. Blamed; never retried, since
+    /// nothing is retried after output.
+    BrokeStream,
 }
 
 impl AttemptFailure {
     pub const fn try_next_slot(&self) -> bool {
-        !matches!(self, Self::ClientFault { .. })
+        !matches!(self, Self::ClientFault { .. } | Self::Abandoned | Self::BrokeStream)
     }
     pub const fn blames_slot(&self) -> bool {
-        !matches!(self, Self::ClientFault { .. })
+        !matches!(self, Self::ClientFault { .. } | Self::ByRouter | Self::Abandoned)
     }
 }
 
@@ -314,5 +323,12 @@ mod tests {
         assert!(AttemptFailure::IdentityChanged.try_next_slot());
         assert!(!AttemptFailure::ClientFault { status: 413 }.try_next_slot());
         assert!(!AttemptFailure::ClientFault { status: 413 }.blames_slot());
+        assert!(
+            AttemptFailure::ByRouter.try_next_slot() && !AttemptFailure::ByRouter.blames_slot()
+        );
+        assert!(!AttemptFailure::Abandoned.try_next_slot());
+        assert!(!AttemptFailure::Abandoned.blames_slot());
+        assert!(AttemptFailure::BrokeStream.blames_slot());
+        assert!(!AttemptFailure::BrokeStream.try_next_slot());
     }
 }

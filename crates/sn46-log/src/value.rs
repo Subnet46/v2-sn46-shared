@@ -125,6 +125,9 @@ impl LogValue for AttemptFailure {
             Self::ClientFault { status } => {
                 let _ = write!(out, "client_fault:{status}");
             }
+            Self::ByRouter => out.push_str("by_router"),
+            Self::Abandoned => out.push_str("abandoned"),
+            Self::BrokeStream => out.push_str("broke_stream"),
         }
     }
 }
