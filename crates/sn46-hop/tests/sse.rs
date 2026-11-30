@@ -361,3 +361,13 @@ fn bytes_out_without_a_copy_when_the_event_lies_in_the_chunk() {
     assert_eq!(out[1], &b"data: b\n\n"[..]);
     assert!(std::ptr::eq(out[1].as_ptr(), chunk[9..].as_ptr()), "a slice of the chunk");
 }
+
+#[test]
+fn a_splitter_never_prints_the_text_it_holds() {
+    // AGENTS.md: customer text never in Debug.
+    let mut splitter = sn46_hop::sse::Splitter::new(1_024);
+    splitter.feed(b"data: {\"content\":\"secret\"", |_| {}).unwrap();
+    let shown = format!("{splitter:?}");
+    assert!(!shown.contains("secret") && !shown.contains("115, 101, 99"), "{shown}");
+    assert!(shown.contains("pending_bytes"), "{shown}");
+}

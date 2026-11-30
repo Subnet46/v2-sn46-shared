@@ -279,8 +279,7 @@ enum Bom {
 }
 
 /// The incremental splitter. One per stream; [`Splitter::reset`] makes it ready for the next
-/// stream and keeps its buffers.
-#[derive(Debug)]
+/// stream and keeps its buffers. Its `Debug` shows buffer lengths only: they hold customer text.
 pub struct Splitter {
     limit: usize,
     /// The open event, when it started in an earlier chunk. Never longer than `limit + 2`.
@@ -290,6 +289,17 @@ pub struct Splitter {
     scratch: Vec<u8>,
     bom: Bom,
     failed: bool,
+}
+
+impl std::fmt::Debug for Splitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Splitter")
+            .field("limit", &self.limit)
+            .field("pending_bytes", &self.pending.len())
+            .field("scratch_bytes", &self.scratch.len())
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Splitter {
