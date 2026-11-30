@@ -148,6 +148,9 @@ fn limits_of_zero_are_refused_and_small_helpers_exist() {
     assert!(AdmissionLimits::new(ok).is_ok());
     let refused = |spec| AdmissionLimits::new(spec).unwrap_err();
     assert_eq!(refused(AdmissionSpec { max_attempts: 0, ..ok }), LimitsError::NoAttempts);
+    // R13: four at most; the trace keeps four.
+    assert_eq!(refused(AdmissionSpec { max_attempts: 5, ..ok }), LimitsError::TooManyAttempts);
+    assert!(AdmissionLimits::new(AdmissionSpec { max_attempts: 4, ..ok }).is_ok());
     assert_eq!(refused(AdmissionSpec { drain_secs: 0, ..ok }), LimitsError::Zero);
     assert_eq!(refused(AdmissionSpec { keep_alive_ms: 0, ..ok }), LimitsError::Zero);
     assert_eq!(
