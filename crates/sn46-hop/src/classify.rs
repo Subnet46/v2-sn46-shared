@@ -346,17 +346,21 @@ fn usage_member<E: Editor>(
         b"prompt_tokens" => PROMPT,
         b"completion_tokens" => COMPLETION,
         b"prompt_cache_hit_tokens" => CACHED_VENDOR,
+        // A second details object makes the usage a duplicate, and is still walked for the
+        // editor: an allow list must reach inside it as inside the first.
         b"prompt_tokens_details" => {
             if once(&mut counting.seen, PROMPT_DETAILS).is_none() {
                 counting.duplicate = true;
-                return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(2));
+                let wanted = (&b"cached_tokens"[..], CACHED);
+                return usage_details(d, at, wanted, &mut Counting::default(), editor);
             }
             return usage_details(d, at, (b"cached_tokens", CACHED), counting, editor);
         }
         b"completion_tokens_details" => {
             if once(&mut counting.seen, COMPLETION_DETAILS).is_none() {
                 counting.duplicate = true;
-                return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(2));
+                let wanted = (&b"reasoning_tokens"[..], REASONING);
+                return usage_details(d, at, wanted, &mut Counting::default(), editor);
             }
             return usage_details(d, at, (b"reasoning_tokens", REASONING), counting, editor);
         }
