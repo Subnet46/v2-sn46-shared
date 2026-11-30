@@ -35,6 +35,56 @@ impl RegistrationMessage<'_> {
     }
 }
 
+/// What a miner signs to take its proxy off the subnet: the same shape as a registration, its own
+/// domain, so one signature can never be replayed as the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeregistrationMessage<'a> {
+    pub hotkey: Hotkey,
+    pub nonce: &'a str,
+}
+
+impl DeregistrationMessage<'_> {
+    pub const DOMAIN: &'static str = "sn46.v2.deregister/1";
+    /// The exact text to sign.
+    pub fn text(&self) -> String {
+        format!("{}\nhotkey={}\nnonce={}", Self::DOMAIN, self.hotkey, self.nonce)
+    }
+}
+
+/// `POST /v1/register/challenge` (P5): a single-use nonce for this hotkey.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengeRequest {
+    pub hotkey: Hotkey,
+}
+
+/// The answer to a [`ChallengeRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Challenge {
+    pub nonce: String,
+    pub expires_at_ms: u64,
+}
+
+/// `POST /v1/register`: the hotkey's sr25519 signature (hex) over [`RegistrationMessage::text`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterRequest {
+    pub hotkey: Hotkey,
+    pub proxy: String,
+    pub nonce: String,
+    pub signature: String,
+}
+
+/// `POST /v1/deregister`: the hotkey's signature (hex) over [`DeregistrationMessage::text`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeregisterRequest {
+    pub hotkey: Hotkey,
+    pub nonce: String,
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RegistrationError {
     #[error("unknown, used or expired challenge")]
@@ -117,6 +167,18 @@ pub struct WhitelistEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deregistration_text_is_never_a_registration_text() {
+        let hotkey = Hotkey::from_public_key([4; 32]);
+        let de = DeregistrationMessage { hotkey, nonce: "n1" }.text();
+        let re = RegistrationMessage { hotkey, proxy_url: "https://p:8443", nonce: "n1" }.text();
+        assert!(
+            de.starts_with(DeregistrationMessage::DOMAIN)
+                && re.starts_with(RegistrationMessage::DOMAIN)
+        );
+        assert_ne!(de.lines().next(), re.lines().next());
+    }
 
     #[test]
     fn the_signed_text_is_fixed() {
