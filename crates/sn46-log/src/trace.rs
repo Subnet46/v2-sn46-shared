@@ -182,6 +182,11 @@ impl Trace {
             Some(slot) => *slot = Some(a),
             None => self.extra_attempts = self.extra_attempts.saturating_add(1),
         }
+        // In the order they started: a hedge's race can end the later attempt first (ADR 0014).
+        let filled = self.attempts.iter().take_while(|s| s.is_some()).count();
+        if let Some(marks) = self.attempts.get_mut(..filled) {
+            marks.sort_by_key(|mark| mark.map(|m| m.started_micros));
+        }
     }
     pub fn attempts(&self) -> impl Iterator<Item = &AttemptMark> {
         self.attempts.iter().flatten()

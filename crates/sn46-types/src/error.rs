@@ -84,6 +84,9 @@ pub enum Failure {
     InsufficientCredit {
         available: Charge,
     },
+    /// The request id is already held or was settled a moment ago (S9): refused at the hold, so
+    /// two requests can never share one settlement.
+    DuplicateRequest,
     Overloaded(Overload),
     /// Every attempt failed before output. Slots tried, in order, with why each failed.
     NotServed {
@@ -119,6 +122,7 @@ impl Failure {
             Self::Request(RequestError::TooLarge) => "request_too_large",
             Self::BodyTooLarge => "body_too_large",
             Self::InsufficientCredit { .. } => "insufficient_credit",
+            Self::DuplicateRequest => "duplicate_request",
             Self::Overloaded(Overload::Global) => "overloaded_global",
             Self::Overloaded(Overload::Customer) => "overloaded_customer",
             Self::Overloaded(Overload::NoCapacity) => "overloaded_no_capacity",
@@ -179,6 +183,7 @@ impl Failure {
             Self::Request(RequestError::TooLarge) => PublicError::PayloadTooLarge,
             Self::BodyTooLarge => PublicError::PayloadTooLarge,
             Self::InsufficientCredit { available: _ } => PublicError::InsufficientCredit,
+            Self::DuplicateRequest => PublicError::DuplicateRequest,
             Self::Overloaded(Overload::Global | Overload::Customer) => {
                 PublicError::TooManyRequests { retry_after_secs: 5 }
             }
@@ -246,6 +251,8 @@ pub enum PublicError {
     BadRequest(BadRequest),
     PayloadTooLarge,
     InsufficientCredit,
+    /// 409: the request id is in use (S9).
+    DuplicateRequest,
     TooManyRequests {
         retry_after_secs: u32,
     },
@@ -292,6 +299,7 @@ impl PublicError {
             Self::ModelNotFound
             | Self::PayloadTooLarge
             | Self::InsufficientCredit
+            | Self::DuplicateRequest
             | Self::Internal => self.face_v2(),
         }
     }
@@ -341,6 +349,12 @@ impl PublicError {
                 "insufficient_quota",
                 Some("insufficient_credit"),
                 "not enough credit for the worst case of this request",
+            ),
+            Self::DuplicateRequest => face(
+                409,
+                INVALID,
+                Some("duplicate_request"),
+                "a request with this id is already in progress",
             ),
             _ => {
                 debug_assert!(matches!(self, Self::Internal), "face() sends only v2 errors here");
@@ -511,6 +525,9 @@ const HIDDEN: &[&str] = &[
     "nanogpt",
     "nano-gpt",
     "nano gpt",
+    "saygm",
+    "say gm",
+    "gm_live_",
     // Other gateways and hosts, and words that would describe how we serve.
     "runware",
     "openrouter",
@@ -677,6 +694,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_gm_error_body_is_scrubbed_and_gmail_is_not_touched() {
+        let body = "SayGM: key gm_live_abc123 rejected by api.saygm.com, contact support@gmail.com";
+        let scrubbed = Scrubbed::from_provider(body, Model::DeepSeekV41Flash, "");
+        let lower = scrubbed.as_str().to_ascii_lowercase();
+        assert!(!lower.contains("saygm") && !lower.contains("gm_live_"), "{lower}");
+        let plain = Scrubbed::from_provider("write to me at gmail", Model::DeepSeekV41Flash, "");
+        assert!(plain.as_str().contains("gmail"), "{}", plain.as_str());
+    }
     use super::*;
     use crate::units::{Amount, Units};
 
@@ -698,6 +725,7 @@ mod tests {
             Failure::NoSuchRoute,
             Failure::BodyTooLarge,
             Failure::InsufficientCredit { available: Amount::new(Units::new(5)) },
+            Failure::DuplicateRequest,
             Failure::NotServed {
                 attempts: vec![
                     (p, A::Busy { retry_after_secs: Some(7) }),

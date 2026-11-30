@@ -15,8 +15,8 @@ pub enum ConsensusMode {
     /// exact only while we carry the majority of validating stake. An empty row, or one older
     /// than about 14 epochs, pays stakers.
     Yuma,
-    /// Only the stake leader's row counts, stored raw. An empty row pays every UID equally; a new
-    /// leader's old row applies at once and never expires.
+    /// Only the stake leader's row counts, stored as sent and paid `pool x w / sum(w)`. An empty
+    /// row pays every UID equally; a new leader's old row applies at once and never expires.
     Null,
 }
 
@@ -482,19 +482,17 @@ mod summary_wire {
     }
 }
 
-/// The total every row sums to.
-pub const WEIGHT_SUM: u32 = 65_535;
+/// The largest entry of every row: the chain's weight scale.
+pub const WEIGHT_TOP: u16 = u16::MAX;
 /// Most payees one row carries.
 pub const ROW_PAYEES_MAX: usize = 4_096;
-crate::static_check!(WEIGHT_SUM == u16::MAX as u32, "one weight can carry the whole row");
+crate::static_check!(WEIGHT_TOP == u16::MAX, "a weight is one u16");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RowError {
     #[error("more entries than a row can carry")]
     TooManyEntries,
-    #[error("a raw row must sum to 65,535")]
-    Sum,
-    #[error("a Yuma row must have 65,535 as its largest entry")]
+    #[error("a row must have 65,535 as its largest entry")]
     NotMaxUpscaled,
     #[error("a UID appears twice")]
     Duplicate,
@@ -502,9 +500,16 @@ pub enum RowError {
     BurnIsPayee,
 }
 
-/// A row that can be submitted. It always sums to 65,535, so it is never empty or all-zero (an
-/// empty row under null consensus pays every UID equally; under Yuma it pays stakers). With nothing
-/// owed it is all burn, which is also the dead-man row.
+/// A row that can be submitted, in either consensus mode. Its largest entry, burn included, is
+/// exactly 65,535, so it is never empty or all-zero (an empty row under null consensus pays every
+/// UID equally; under Yuma it pays stakers). With nothing owed it is all burn, which is also the
+/// dead-man row.
+///
+/// Why the largest entry and not the sum (decision P1, 27 Nov): Yuma rescales every row so its
+/// largest entry is 65,535, so a row built in that form is stored unchanged (the payout hunt found
+/// a row summing to 65,535 rescaled with rounding and paid 1,333 against a claim of 1,000). Null
+/// stores the row as sent and pays `pool x w / sum(w)` either way; scaled up, the step of pay is
+/// finer whenever miners and not the burn dominate the row. One shape for both modes.
 ///
 /// How the weights are derived from claims (experiment C): round miner weights down, hand the
 /// residue out by largest remainder but never past a claim, burn the rest.
@@ -513,68 +518,34 @@ pub enum RowError {
 pub struct WeightRow {
     entries: Vec<(Uid, u16)>,
     burn: (Uid, u16),
-    shape: RowShape,
-}
-
-/// What makes a row valid depends on how the chain will read it (found by the payout hunt: a row
-/// summing to 65,535 sent under Yuma is rescaled with rounding and paid 1,333 against a claim of
-/// 1,000).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RowShape {
-    /// Null consensus stores the row as sent: weights sum to exactly 65,535.
-    SumsToFull,
-    /// Yuma rescales a row so its largest entry is 65,535. A row is built already in that form, so
-    /// the chain's rescale changes nothing: the largest entry (burn included) is exactly
-    /// 65,535.
-    MaxIsFull,
-}
-
-impl RowShape {
-    pub const fn for_mode(mode: ConsensusMode) -> Self {
-        match mode {
-            ConsensusMode::Null => Self::SumsToFull,
-            ConsensusMode::Yuma => Self::MaxIsFull,
-        }
-    }
+    mode: ConsensusMode,
 }
 
 #[derive(Serialize, Deserialize)]
 struct WeightRowWire {
     entries: Vec<(Uid, u16)>,
     burn: (Uid, u16),
-    shape: RowShape,
+    mode: ConsensusMode,
 }
 
 impl TryFrom<WeightRowWire> for WeightRow {
     type Error = RowError;
     fn try_from(wire: WeightRowWire) -> Result<Self, RowError> {
-        Self::with_shape(wire.shape, wire.entries, wire.burn)
+        Self::for_mode(wire.mode, wire.entries, wire.burn)
     }
 }
 
 impl From<WeightRow> for WeightRowWire {
     fn from(row: WeightRow) -> Self {
-        Self { entries: row.entries, burn: row.burn, shape: row.shape }
+        Self { entries: row.entries, burn: row.burn, mode: row.mode }
     }
 }
 
 impl WeightRow {
-    /// A row for null consensus: weights sum to 65,535.
-    pub fn new(entries: Vec<(Uid, u16)>, burn: (Uid, u16)) -> Result<Self, RowError> {
-        Self::with_shape(RowShape::SumsToFull, entries, burn)
-    }
-
-    /// A row in the shape the given consensus mode needs.
+    /// A row for `mode`: entries sorted by UID with zero weights dropped, refused unless its
+    /// largest entry (burn included) is 65,535.
     pub fn for_mode(
         mode: ConsensusMode,
-        entries: Vec<(Uid, u16)>,
-        burn: (Uid, u16),
-    ) -> Result<Self, RowError> {
-        Self::with_shape(RowShape::for_mode(mode), entries, burn)
-    }
-
-    pub fn with_shape(
-        shape: RowShape,
         mut entries: Vec<(Uid, u16)>,
         burn: (Uid, u16),
     ) -> Result<Self, RowError> {
@@ -583,7 +554,6 @@ impl WeightRow {
             return Err(RowError::TooManyEntries);
         }
         entries.sort_unstable_by_key(|(uid, _)| *uid);
-        let mut sum = u32::from(burn.1);
         let mut largest = burn.1;
         let mut previous: Option<Uid> = None;
         for (uid, weight) in &entries {
@@ -593,40 +563,28 @@ impl WeightRow {
             if *uid == burn.0 {
                 return Err(RowError::BurnIsPayee);
             }
-            sum = sum.saturating_add(u32::from(*weight));
             largest = largest.max(*weight);
             previous = Some(*uid);
         }
-        match shape {
-            RowShape::SumsToFull if sum != WEIGHT_SUM => return Err(RowError::Sum),
-            RowShape::MaxIsFull if largest != u16::MAX => return Err(RowError::NotMaxUpscaled),
-            RowShape::SumsToFull | RowShape::MaxIsFull => {}
+        if largest != u16::MAX {
+            return Err(RowError::NotMaxUpscaled);
         }
-        let row = Self { entries, burn, shape };
+        let row = Self { entries, burn, mode };
         row.debug_check();
         Ok(row)
     }
     /// Pays nobody, burns the pool. Submitted when nothing is owed and when the signer cannot trust
-    /// its inputs. One entry of 65,535 has both shapes; the row is labelled for `mode`.
+    /// its inputs.
     pub fn all_burn(mode: ConsensusMode, burn_uid: Uid) -> Self {
-        let shape = RowShape::for_mode(mode);
-        let row = Self { entries: Vec::new(), burn: (burn_uid, u16::MAX), shape };
+        let row = Self { entries: Vec::new(), burn: (burn_uid, u16::MAX), mode };
         row.debug_check();
         row
     }
     /// The invariants every row holds, checked where a row is made and again where it is used.
     pub fn debug_check(&self) {
-        let total: u32 = self.entries.iter().map(|(_, weight)| u32::from(*weight)).sum();
-        let total = total.saturating_add(u32::from(self.burn.1));
         let largest =
             self.entries.iter().map(|(_, weight)| *weight).max().unwrap_or(0).max(self.burn.1);
-        match self.shape {
-            RowShape::SumsToFull => debug_assert_eq!(total, WEIGHT_SUM, "a raw row always sums"),
-            RowShape::MaxIsFull => {
-                debug_assert_eq!(largest, u16::MAX, "a Yuma row is already rescaled")
-            }
-        }
-        debug_assert!(total > 0, "a row is never empty or all-zero");
+        debug_assert_eq!(largest, u16::MAX, "a row is built in the shape the chain keeps");
         debug_assert!(self.entries.iter().all(|(_, weight)| *weight > 0), "no zero entries");
         debug_assert!(
             self.entries.iter().all(|(uid, _)| *uid != self.burn.0),
@@ -635,22 +593,16 @@ impl WeightRow {
         debug_assert!(self.entries.is_sorted_by(|a, b| a.0 < b.0), "sorted, no duplicates");
         debug_assert!(self.entries.len() <= ROW_PAYEES_MAX, "more payees than a row carries");
     }
-    pub const fn shape(&self) -> RowShape {
-        self.shape
-    }
-    /// The consensus mode the row is shaped for.
+    /// The consensus mode the row was built for.
     pub const fn mode(&self) -> ConsensusMode {
-        match self.shape {
-            RowShape::SumsToFull => ConsensusMode::Null,
-            RowShape::MaxIsFull => ConsensusMode::Yuma,
-        }
+        self.mode
     }
     /// All weights, burn included. At most 65,535 x 4,097, so it fits.
     pub fn sum(&self) -> u32 {
         let miners = self.entries.iter().fold(0u32, |sum, (_, w)| sum.saturating_add((*w).into()));
         miners.saturating_add(u32::from(self.burn.1))
     }
-    /// The largest weight, burn included.
+    /// The largest weight, burn included: always 65,535.
     pub fn largest(&self) -> u16 {
         let miners = self.entries.iter().map(|(_, weight)| *weight).max().unwrap_or(0);
         miners.max(self.burn.1)
@@ -666,7 +618,7 @@ impl WeightRow {
     /// The row as `Weights[netuid, validator]` reads once it has landed: every non-zero entry,
     /// burn included, sorted by UID. An audit of a summary is not complete until the row it
     /// recomputed has been compared with this read from the chain: a summary with a paid line
-    /// deleted can be consistent in itself (under Yuma the burn weight is 65,535 either way).
+    /// deleted can be consistent in itself (the burn weight is 65,535 either way).
     pub fn stored(&self) -> Vec<(Uid, u16)> {
         let mut stored = self.entries.clone();
         if self.burn.1 > 0 {
@@ -726,6 +678,8 @@ impl AlphaRao {
 /// (under null consensus every staked UID receives them). A hotkey appears at most once (T8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credited {
+    /// The epoch at whose end the chain paid: a summary's pay epoch, the one after the claim
+    /// epoch whose work it paid for (C4). Settling matches credits to a claim through it.
     epoch: EpochId,
     /// Sorted by hotkey, no hotkey twice.
     per_miner: Vec<(Hotkey, AlphaRao)>,
@@ -829,18 +783,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_row_always_sums_and_is_never_empty() {
+    fn a_row_tops_out_at_65535_and_is_never_empty() {
         let u = Uid::new;
-        assert_eq!(WeightRow::new(vec![], (u(0), 0)), Err(RowError::Sum));
-        assert_eq!(WeightRow::new(vec![(u(1), 10)], (u(0), 10)), Err(RowError::Sum));
-        assert_eq!(
-            WeightRow::new(vec![(u(1), 5), (u(1), 5)], (u(0), 65_525)),
-            Err(RowError::Duplicate)
-        );
-        assert_eq!(WeightRow::new(vec![(u(0), 5)], (u(0), 65_530)), Err(RowError::BurnIsPayee));
-        let row = WeightRow::new(vec![(u(9), 100), (u(3), 0), (u(2), 35)], (u(0), 65_400)).unwrap();
-        assert_eq!(row.entries(), &[(u(2), 35), (u(9), 100)], "sorted, zero weights dropped");
-        assert_eq!(WeightRow::all_burn(ConsensusMode::Null, u(0)).burn(), (u(0), 65_535));
+        for mode in [ConsensusMode::Null, ConsensusMode::Yuma] {
+            assert_eq!(WeightRow::for_mode(mode, vec![], (u(0), 0)), Err(RowError::NotMaxUpscaled));
+            let small = vec![(u(1), 10)];
+            assert_eq!(WeightRow::for_mode(mode, small, (u(0), 10)), Err(RowError::NotMaxUpscaled));
+            let twice = vec![(u(1), 5), (u(1), 5)];
+            assert_eq!(WeightRow::for_mode(mode, twice, (u(0), 65_535)), Err(RowError::Duplicate));
+            let burn = vec![(u(0), 5)];
+            assert_eq!(WeightRow::for_mode(mode, burn, (u(0), 65_535)), Err(RowError::BurnIsPayee));
+            let entries = vec![(u(9), 100), (u(3), 0), (u(2), 35)];
+            let row = WeightRow::for_mode(mode, entries, (u(0), 65_535)).unwrap();
+            assert_eq!(row.entries(), &[(u(2), 35), (u(9), 100)], "sorted, zero weights dropped");
+            assert_eq!(row.mode(), mode);
+            assert_eq!(WeightRow::all_burn(mode, u(0)).burn(), (u(0), 65_535));
+        }
     }
 
     fn summary() -> EpochSummary {
