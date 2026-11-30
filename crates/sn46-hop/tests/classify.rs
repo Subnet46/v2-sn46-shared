@@ -578,3 +578,12 @@ fn a_second_details_object_is_offered_to_the_editor_too() {
     assert_eq!(verdict.usage, UsageSeen::Object(Err(UsageError::Duplicate)));
     assert_eq!(editor.cuts.len(), 2, "both details objects: {:?}", editor.cuts);
 }
+
+#[test]
+fn refusal_text_is_measured_but_is_no_token() {
+    let verdict = classify(br#"{"choices":[{"delta":{"refusal":"I can\u00e9t"}}]}"#);
+    assert_eq!((verdict.signal, verdict.refusal_chars), (Signal::Other, 7));
+    let twice = classify(br#"{"choices":[{"delta":{"refusal":"ab","refusal":"c"}}]}"#);
+    assert_eq!(twice.refusal_chars, 3, "every occurrence counts");
+    assert_eq!(classify(br#"{"choices":[{"delta":{"refusal":null}}]}"#).refusal_chars, 0);
+}

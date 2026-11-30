@@ -97,6 +97,9 @@ pub struct Verdict<'a> {
     pub reasoning_chars: u32,
     /// Bytes of JSON in non-empty `tool_calls` arrays.
     pub tool_calls_bytes: u32,
+    /// Characters of `refusal` text in the event's deltas: answer text for an output cut, though
+    /// no token (v1's classifier reads none from it, and the signal stays v1's).
+    pub refusal_chars: u32,
 }
 
 impl Verdict<'_> {
@@ -116,6 +119,7 @@ impl Verdict<'_> {
             visible_chars: 0,
             reasoning_chars: 0,
             tool_calls_bytes: 0,
+            refusal_chars: 0,
         }
     }
 }
@@ -186,6 +190,7 @@ struct Walk {
     visible_chars: u32,
     reasoning_chars: u32,
     tool_calls_bytes: u32,
+    refusal_chars: u32,
 }
 
 /// A member with its key decoded.
@@ -406,6 +411,8 @@ struct DeltaText {
     content: u32,
     reasoning_content: Option<u32>,
     reasoning: Option<u32>,
+    /// `refusal` text, every occurrence (no schema key of ours, so a repeat is not refused).
+    refusal: u32,
 }
 
 const CONTENT: u8 = 1;
@@ -483,6 +490,15 @@ fn delta_member<E: Editor>(
         b"reasoning_content" => REASONING_CONTENT,
         b"reasoning" => REASONING_ALIAS,
         b"tool_calls" => return tool_calls(d, at, text, walk, editor),
+        b"refusal" => {
+            let end = json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(4))?;
+            if let Some(quoted) = json::string(d, at) {
+                let inner = d.get(at.checked_add(1)?..quoted.end.checked_sub(1)?)?;
+                let chars = json::char_count(inner, quoted.escaped);
+                text.refusal = text.refusal.saturating_add(chars);
+            }
+            return Some(end);
+        }
         _ => return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(4)),
     };
     once(&mut text.seen, bit)?;
@@ -514,6 +530,7 @@ fn delta<E: Editor>(d: &[u8], at: usize, walk: &mut Walk, editor: &mut E) -> Opt
                 let reasoning = text.reasoning_content.or(text.reasoning).unwrap_or(0);
                 walk.visible_chars = walk.visible_chars.saturating_add(text.content);
                 walk.reasoning_chars = walk.reasoning_chars.saturating_add(reasoning);
+                walk.refusal_chars = walk.refusal_chars.saturating_add(text.refusal);
                 debug_assert!(after > at);
                 return Some(after);
             }
@@ -772,6 +789,7 @@ pub fn read<'a, E: Editor>(data: &'a [u8], editor: &mut E) -> (Verdict<'a>, usiz
         visible_chars: walk.visible_chars,
         reasoning_chars: walk.reasoning_chars,
         tool_calls_bytes: walk.tool_calls_bytes,
+        refusal_chars: walk.refusal_chars,
     };
     (verdict, offset)
 }
