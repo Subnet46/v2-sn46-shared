@@ -159,6 +159,10 @@ pub enum Provider {
     RedPill,
     OpenCode,
     NanoGpt,
+    /// SayGM (Bittensor SN28), a gateway over unnamed upstreams that include other providers in
+    /// this list. Not whitelisted in release one (ADR 0022); routing never counts it as a
+    /// different provider from any other.
+    Gm,
     /// A fake provider for load tests and rehearsals. Only in dev builds: the release image and the
     /// release router cannot name it.
     #[cfg(feature = "dev")]
@@ -166,7 +170,7 @@ pub enum Provider {
 }
 
 /// The number of real providers.
-pub const PROVIDERS_REAL: usize = 14;
+pub const PROVIDERS_REAL: usize = 15;
 
 impl Provider {
     /// Every real provider. `Fake` is never in it, so nothing that walks the list reaches the fake.
@@ -185,6 +189,7 @@ impl Provider {
         Self::RedPill,
         Self::OpenCode,
         Self::NanoGpt,
+        Self::Gm,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -203,6 +208,7 @@ impl Provider {
             Self::RedPill => "redpill",
             Self::OpenCode => "opencode",
             Self::NanoGpt => "nanogpt",
+            Self::Gm => "gm",
             #[cfg(feature = "dev")]
             Self::Fake => "fake",
         }
@@ -229,6 +235,7 @@ impl Provider {
             Self::RedPill => 12,
             Self::OpenCode => 13,
             Self::NanoGpt => 14,
+            Self::Gm => 15,
             #[cfg(feature = "dev")]
             Self::Fake => FAKE_PROVIDER_CODE,
         }
@@ -256,6 +263,8 @@ impl Provider {
             Self::RedPill => &["redpill", "red pill", "phala"],
             Self::OpenCode => &["opencode", "open code"],
             Self::NanoGpt => &["nanogpt", "nano-gpt", "nano gpt"],
+            // Not bare "gm": the hidden list matches substrings, and "gm" is inside "gmail".
+            Self::Gm => &["saygm", "say gm", "gm_live_"],
             #[cfg(feature = "dev")]
             Self::Fake => &[],
         }

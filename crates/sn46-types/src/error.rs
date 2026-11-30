@@ -511,6 +511,9 @@ const HIDDEN: &[&str] = &[
     "nanogpt",
     "nano-gpt",
     "nano gpt",
+    "saygm",
+    "say gm",
+    "gm_live_",
     // Other gateways and hosts, and words that would describe how we serve.
     "runware",
     "openrouter",
@@ -676,6 +679,16 @@ mod tests {
                 assert!(!scrubbed.as_str().to_ascii_lowercase().contains(name), "{name} survived");
             }
         }
+    }
+
+    #[test]
+    fn a_gm_error_body_is_scrubbed_and_gmail_is_not_touched() {
+        let body = "SayGM: key gm_live_abc123 rejected by api.saygm.com, contact support@gmail.com";
+        let scrubbed = Scrubbed::from_provider(body, Model::DeepSeekV41Flash, "");
+        let lower = scrubbed.as_str().to_ascii_lowercase();
+        assert!(!lower.contains("saygm") && !lower.contains("gm_live_"), "{lower}");
+        let plain = Scrubbed::from_provider("write to me at gmail", Model::DeepSeekV41Flash, "");
+        assert!(plain.as_str().contains("gmail"), "{}", plain.as_str());
     }
     use super::*;
     use crate::units::{Amount, Units};
