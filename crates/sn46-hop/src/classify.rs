@@ -131,6 +131,10 @@ pub enum Scope {
     Choice,
     /// A choice's `delta` or `message`.
     Delta,
+    /// `prompt_tokens_details` or `completion_tokens_details` inside `usage`.
+    UsageDetails,
+    /// An element of a delta's `tool_calls`.
+    ToolCall,
 }
 
 /// What the response cleaner wants to know while the walker passes. Ranges are offsets into the
@@ -146,6 +150,11 @@ pub trait Editor {
     fn id(&mut self, value: Range<usize>);
     /// A member to cut, with the comma that goes with it.
     fn cut(&mut self, span: Range<usize>);
+    /// The value of a top-level `object` member (any JSON value), for a cleaner that forces it.
+    fn object(&mut self, _value: Range<usize>) {}
+    /// The value of a choice's non-null `finish_reason` (a string, quotes included), for a
+    /// cleaner that allows only the standard reasons.
+    fn finish_reason(&mut self, _value: Range<usize>) {}
 }
 
 /// Classification only: nothing is cut or replaced.
@@ -291,11 +300,12 @@ impl Counting {
 
 /// A details object inside usage (`prompt_tokens_details`, `completion_tokens_details`): one
 /// count is read from it. `at` is the value; returns its end.
-fn usage_details(
+fn usage_details<E: Editor>(
     d: &[u8],
     at: usize,
     wanted: (&[u8], u8),
     counting: &mut Counting,
+    editor: &mut E,
 ) -> Option<usize> {
     // An object is read member by member, each value scanned once; anything else is skipped.
     let Some(mut members) = Members::open(d, at) else {
@@ -314,15 +324,23 @@ fn usage_details(
             Step::Member(member) => member,
         };
         let value_end = json::skip(d, member.value, EVENT_DEPTH_MAX.saturating_sub(3))?;
-        if json::key_name(d, &member, &mut buffer) == wanted.0 {
+        let name = json::key_name(d, &member, &mut buffer);
+        if name == wanted.0 {
             counting.read(d, member.value, wanted.1);
         }
-        members.keep(value_end);
+        let strip = editor.strips(Scope::UsageDetails, name);
+        settle(&mut members, &member, value_end, strip, editor);
     }
 }
 
 /// One member of the usage object. Returns the end of its value.
-fn usage_member(d: &[u8], member: &Member, name: &[u8], counting: &mut Counting) -> Option<usize> {
+fn usage_member<E: Editor>(
+    d: &[u8],
+    named: Named<'_>,
+    counting: &mut Counting,
+    editor: &mut E,
+) -> Option<usize> {
+    let (member, name) = (named.member, named.name);
     let at = member.value;
     let bit = match name {
         b"prompt_tokens" => PROMPT,
@@ -333,14 +351,14 @@ fn usage_member(d: &[u8], member: &Member, name: &[u8], counting: &mut Counting)
                 counting.duplicate = true;
                 return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(2));
             }
-            return usage_details(d, at, (b"cached_tokens", CACHED), counting);
+            return usage_details(d, at, (b"cached_tokens", CACHED), counting, editor);
         }
         b"completion_tokens_details" => {
             if once(&mut counting.seen, COMPLETION_DETAILS).is_none() {
                 counting.duplicate = true;
                 return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(2));
             }
-            return usage_details(d, at, (b"reasoning_tokens", REASONING), counting);
+            return usage_details(d, at, (b"reasoning_tokens", REASONING), counting, editor);
         }
         _ => return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(2)),
     };
@@ -365,8 +383,14 @@ fn usage<E: Editor>(d: &[u8], at: usize, walk: &mut Walk, editor: &mut E) -> Opt
             Step::Member(member) => member,
         };
         let name = json::key_name(d, &member, &mut buffer);
-        let end = usage_member(d, &member, name, &mut counting)?;
         let strip = editor.strips(Scope::Usage, name);
+        let named = Named { member: &member, name };
+        // Edits inside a member that is cut whole would overlap the cut.
+        let end = if strip {
+            usage_member(d, named, &mut counting, &mut NoEdit)?
+        } else {
+            usage_member(d, named, &mut counting, editor)?
+        };
         settle(&mut members, &member, end, strip, editor);
     }
 }
@@ -385,16 +409,52 @@ const REASONING_CONTENT: u8 = 2;
 const REASONING_ALIAS: u8 = 4;
 const TOOL_CALLS: u8 = 8;
 
+/// One element of `tool_calls`: an object has its members offered to the editor (scope
+/// [`Scope::ToolCall`]); anything else passes as it is. Returns its end.
+fn tool_call<E: Editor>(d: &[u8], at: usize, editor: &mut E) -> Option<usize> {
+    let Some(mut members) = Members::open(d, at) else {
+        return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(5));
+    };
+    let mut buffer: KeyBuf = [0; json::KEY_BYTES_MAX];
+    // Bounded by the event: every member consumes bytes of it.
+    loop {
+        let member = match members.next()? {
+            Step::End(after) => {
+                debug_assert!(after > at);
+                return Some(after);
+            }
+            Step::Member(member) => member,
+        };
+        let value_end = json::skip(d, member.value, EVENT_DEPTH_MAX.saturating_sub(6))?;
+        let strip = editor.strips(Scope::ToolCall, json::key_name(d, &member, &mut buffer));
+        settle(&mut members, &member, value_end, strip, editor);
+    }
+}
+
 /// `tool_calls` in a delta: null, or an array, non-empty for a token.
-fn tool_calls(d: &[u8], at: usize, text: &mut DeltaText, walk: &mut Walk) -> Option<usize> {
+fn tool_calls<E: Editor>(
+    d: &[u8],
+    at: usize,
+    text: &mut DeltaText,
+    walk: &mut Walk,
+    editor: &mut E,
+) -> Option<usize> {
     once(&mut text.seen, TOOL_CALLS)?;
     if let Some(end) = json::null(d, at) {
         return Some(end);
     }
-    if d.get(at) != Some(&b'[') {
-        return None;
-    }
-    let end = json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(4))?;
+    let mut elements = Elements::open(d, at)?;
+    // Bounded by the event: every element consumes bytes of it.
+    let end = loop {
+        match elements.next()? {
+            Item::End(after) => break after,
+            Item::At(element) => {
+                let element_end = tool_call(d, element, editor)?;
+                debug_assert!(element_end > element);
+                elements.advance(element_end);
+            }
+        }
+    };
     let first = json::ws(d, at.checked_add(1)?);
     if d.get(first) != Some(&b']') {
         walk.token = true;
@@ -406,19 +466,19 @@ fn tool_calls(d: &[u8], at: usize, text: &mut DeltaText, walk: &mut Walk) -> Opt
 }
 
 /// One member of a delta. Returns the end of its value.
-fn delta_member(
+fn delta_member<E: Editor>(
     d: &[u8],
-    member: &Member,
-    name: &[u8],
+    named: Named<'_>,
     text: &mut DeltaText,
     walk: &mut Walk,
+    editor: &mut E,
 ) -> Option<usize> {
-    let at = member.value;
-    let bit = match name {
+    let at = named.member.value;
+    let bit = match named.name {
         b"content" => CONTENT,
         b"reasoning_content" => REASONING_CONTENT,
         b"reasoning" => REASONING_ALIAS,
-        b"tool_calls" => return tool_calls(d, at, text, walk),
+        b"tool_calls" => return tool_calls(d, at, text, walk, editor),
         _ => return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(4)),
     };
     once(&mut text.seen, bit)?;
@@ -456,19 +516,25 @@ fn delta<E: Editor>(d: &[u8], at: usize, walk: &mut Walk, editor: &mut E) -> Opt
             Step::Member(member) => member,
         };
         let name = json::key_name(d, &member, &mut buffer);
-        let end = delta_member(d, &member, name, &mut text, walk)?;
         let strip = editor.strips(Scope::Delta, name);
+        let named = Named { member: &member, name };
+        let end = if strip {
+            delta_member(d, named, &mut text, walk, &mut NoEdit)?
+        } else {
+            delta_member(d, named, &mut text, walk, editor)?
+        };
         settle(&mut members, &member, end, strip, editor);
     }
 }
 
 /// A `message` (the non-streaming twin of `delta`): nothing is classified from it, vendor fields
-/// are cut from it. Any value is accepted, as v1 accepts it.
+/// are cut from it. An object or null; anything else makes the event unreadable (v1 accepts any
+/// value: a leniency written down in `corner-cases-wire.md`, overnight review W3).
 fn message<E: Editor>(d: &[u8], at: usize, editor: &mut E) -> Option<usize> {
-    // An object is read member by member, each value scanned once; anything else is skipped.
-    let Some(mut members) = Members::open(d, at) else {
-        return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(3));
-    };
+    if let Some(end) = json::null(d, at) {
+        return Some(end);
+    }
+    let mut members = Members::open(d, at)?;
     let mut buffer: KeyBuf = [0; json::KEY_BYTES_MAX];
     // Bounded by the event: every member consumes bytes of it.
     loop {
@@ -506,6 +572,7 @@ fn choice_member<E: Editor>(
             let quoted = json::string(d, at)?;
             walk.terminal = true;
             walk.finished = true;
+            editor.finish_reason(at..quoted.end);
             Some(quoted.end)
         }
         b"delta" => {
@@ -617,6 +684,11 @@ fn top_member<E: Editor>(
         b"id" => {
             let end = json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(1))?;
             editor.id(at..end);
+            Some(end)
+        }
+        b"object" => {
+            let end = json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(1))?;
+            editor.object(at..end);
             Some(end)
         }
         _ => json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(1)),

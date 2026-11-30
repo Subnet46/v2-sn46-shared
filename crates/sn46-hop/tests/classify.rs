@@ -471,3 +471,100 @@ fn only_json_whitespace_is_trimmed_around_the_data() {
     assert_eq!(signal(" \t\r\n{\"error\":{}}\n "), Signal::Error);
     assert_eq!(signal("\n[DONE]\r\n"), Signal::Done);
 }
+
+/// Records what a cleaner would be told, for the editor hooks.
+#[derive(Default)]
+struct Recorder {
+    strip: Vec<(sn46_hop::classify::Scope, &'static str)>,
+    cuts: Vec<std::ops::Range<usize>>,
+    objects: Vec<std::ops::Range<usize>>,
+    reasons: Vec<std::ops::Range<usize>>,
+}
+
+impl sn46_hop::classify::Editor for Recorder {
+    fn strips(&self, scope: sn46_hop::classify::Scope, key: &[u8]) -> bool {
+        self.strip.iter().any(|(s, k)| *s == scope && k.as_bytes() == key)
+    }
+    fn model(&mut self, _: std::ops::Range<usize>) {}
+    fn id(&mut self, _: std::ops::Range<usize>) {}
+    fn cut(&mut self, span: std::ops::Range<usize>) {
+        self.cuts.push(span);
+    }
+    fn object(&mut self, value: std::ops::Range<usize>) {
+        self.objects.push(value);
+    }
+    fn finish_reason(&mut self, value: std::ops::Range<usize>) {
+        self.reasons.push(value);
+    }
+}
+
+fn cut_text(data: &str, cuts: &[std::ops::Range<usize>]) -> String {
+    let mut out = String::new();
+    let mut done = 0;
+    for cut in cuts {
+        out.push_str(&data[done..cut.start]);
+        done = cut.end;
+    }
+    out.push_str(&data[done..]);
+    out
+}
+
+#[test]
+fn a_message_that_is_neither_object_nor_null_is_unreadable() {
+    unreadable(br#"{"choices":[{"message":"hi"}]}"#);
+    unreadable(br#"{"choices":[{"message":[1]}]}"#);
+    unreadable(br#"{"choices":[{"message":3}]}"#);
+    assert_eq!(
+        signal(r#"{"choices":[{"message":null,"finish_reason":"stop"}]}"#),
+        Signal::Terminal
+    );
+}
+
+#[test]
+fn usage_details_and_tool_calls_offer_their_members_to_the_editor() {
+    use sn46_hop::classify::{Scope, read};
+    let data = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"f"},"x_vendor":1},7]}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1,"audio_tokens":0}}}"#;
+    let mut editor = Recorder {
+        strip: vec![(Scope::ToolCall, "x_vendor"), (Scope::UsageDetails, "audio_tokens")],
+        ..Recorder::default()
+    };
+    let (verdict, offset) = read(data.as_bytes(), &mut editor);
+    assert_eq!(offset, 0);
+    assert_eq!(verdict.signal, Signal::TokenTerminal);
+    let UsageSeen::Object(Ok(tokens)) = verdict.usage else { panic!("{:?}", verdict.usage) };
+    assert_eq!(tokens.cached(), 1, "a cut details member still counts");
+    let cleaned = cut_text(data, &editor.cuts);
+    assert!(!cleaned.contains("x_vendor") && !cleaned.contains("audio_tokens"), "{cleaned}");
+    assert!(cleaned.contains(r#""function":{"name":"f"}}"#), "{cleaned}");
+    serde_json::from_str::<serde_json::Value>(&cleaned).expect("still JSON");
+}
+
+#[test]
+fn no_edit_is_offered_inside_a_member_that_is_cut_whole() {
+    use sn46_hop::classify::{Scope, read};
+    let data = r#"{"choices":[{"delta":{"tool_calls":[{"x_vendor":1}]}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"prompt_tokens_details":{"audio_tokens":0}}}"#;
+    let mut editor = Recorder {
+        strip: vec![
+            (Scope::Delta, "tool_calls"),
+            (Scope::ToolCall, "x_vendor"),
+            (Scope::Usage, "prompt_tokens_details"),
+            (Scope::UsageDetails, "audio_tokens"),
+        ],
+        ..Recorder::default()
+    };
+    read(data.as_bytes(), &mut editor);
+    assert_eq!(editor.cuts.len(), 2, "only the two outer members: {:?}", editor.cuts);
+    serde_json::from_str::<serde_json::Value>(&cut_text(data, &editor.cuts)).expect("still JSON");
+}
+
+#[test]
+fn the_object_and_finish_reason_values_are_offered_to_the_editor() {
+    use sn46_hop::classify::read;
+    let data = r#"{"object":"x.chunk","choices":[{"finish_reason":"eos"},{"finish_reason":null}]}"#;
+    let mut editor = Recorder::default();
+    read(data.as_bytes(), &mut editor);
+    let texts: Vec<&str> = editor.objects.iter().map(|r| &data[r.clone()]).collect();
+    assert_eq!(texts, [r#""x.chunk""#]);
+    let reasons: Vec<&str> = editor.reasons.iter().map(|r| &data[r.clone()]).collect();
+    assert_eq!(reasons, [r#""eos""#], "a null reason is not offered");
+}
