@@ -165,12 +165,23 @@ pub const FAULT_MESSAGE_BYTES_MAX: usize = 512;
 /// The provider answered with an error status before any answer byte: its status and its
 /// message, scrubbed of provider names and keys. Sent with [`PROVIDER_FAULT_STATUS`]; the router
 /// judges by `status` whether the customer's request was at fault (400, 413, 422) or the slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderFault {
     /// The provider's HTTP status; 0 when no answer came (connect failure, timeout).
     pub status: u16,
     pub message: String,
+}
+
+/// The message can echo a customer's text back (a provider quoting the prompt it refused), so Debug
+/// shows only its length (AGENTS.md: customer text never in Debug).
+impl std::fmt::Debug for ProviderFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderFault")
+            .field("status", &self.status)
+            .field("message_bytes", &self.message.len())
+            .finish()
+    }
 }
 
 impl ProviderFault {
@@ -223,6 +234,14 @@ mod tests {
         assert_eq!(&a[..32], &[1; 32]);
         assert_ne!(a, report_data(&[1; 32], &[3; 32], &hotkey));
         assert_ne!(a, report_data(&[1; 32], &[2; 32], &other));
+    }
+
+    #[test]
+    fn a_provider_fault_shows_only_status_and_length_in_debug() {
+        let fault = ProviderFault { status: 400, message: "your prompt: tell me a secret".into() };
+        let shown = format!("{fault:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("400") && shown.contains("29"), "{shown}");
     }
 
     #[test]
