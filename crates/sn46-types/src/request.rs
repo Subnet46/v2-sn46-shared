@@ -115,80 +115,18 @@ impl<'a> ChatView<'a> {
     }
 }
 
-/// One pass over the bytes: nesting depth outside strings, and escape sequences inside them.
+/// The whole body is one JSON value, valid against the full grammar, nested at most `depth_max`
+/// deep, with every escape a scalar value or a surrogate pair: checked by the shared strict
+/// scanner ([`crate::json`]).
 ///
 /// The JSON parser does not look inside the strings of fields it skips, so a broken `\u` escape or
-/// an unpaired surrogate there would be accepted here and read differently, or refused, by a
+/// an unpaired surrogate there would be accepted by it and read differently, or refused, by a
 /// provider (found by fuzzing).
 fn structure_ok(body: &[u8], depth_max: u32) -> bool {
-    debug_assert!(depth_max > 0);
-    debug_assert!(body.len() <= BODY_BYTES_MAX, "the loop below is bounded by the body size limit");
-    let mut depth: u32 = 0;
-    let mut in_string = false;
-    let mut at: usize = 0;
-    while let Some(&byte) = body.get(at) {
-        let mut step: usize = 1;
-        if in_string {
-            if byte == b'\\' {
-                match escape_len(body.get(at..).unwrap_or(&[])) {
-                    Some(len) => step = len,
-                    None => return false,
-                }
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else if byte == b'"' {
-            in_string = true;
-        } else if byte == b'{' || byte == b'[' {
-            depth = depth.saturating_add(1);
-            if depth > depth_max {
-                return false;
-            }
-        } else if byte == b'}' || byte == b']' {
-            depth = depth.saturating_sub(1);
-        }
-        debug_assert!(step >= 1, "the scan always advances");
-        debug_assert!(depth <= depth_max);
-        at = at.saturating_add(step);
-    }
-    debug_assert!(at >= body.len());
-    true
-}
-
-/// The length of the escape sequence that `text` starts with, or `None` if it is not a valid one. A
-/// high surrogate must be followed at once by a low one; a low surrogate on its own is refused.
-fn escape_len(text: &[u8]) -> Option<usize> {
-    debug_assert_eq!(text.first(), Some(&b'\\'));
-    let kind = *text.get(1)?;
-    if matches!(kind, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
-        return Some(2);
-    }
-    if kind != b'u' {
-        return None;
-    }
-    let first = hex4(text.get(2..6)?)?;
-    if (0xDC00..=0xDFFF).contains(&first) {
-        return None;
-    }
-    if !(0xD800..=0xDBFF).contains(&first) {
-        return Some(6);
-    }
-    if text.get(6..8)? != b"\\u" {
-        return None;
-    }
-    let second = hex4(text.get(8..12)?)?;
-    if (0xDC00..=0xDFFF).contains(&second) { Some(12) } else { None }
-}
-
-fn hex4(digits: &[u8]) -> Option<u32> {
-    debug_assert_eq!(digits.len(), 4);
-    let mut value: u32 = 0;
-    for &digit in digits {
-        let nibble = char::from(digit).to_digit(16)?;
-        value = value.checked_mul(16)?.checked_add(nibble)?;
-    }
-    debug_assert!(value <= 0xFFFF);
-    Some(value)
+    debug_assert!(depth_max > 0 && depth_max <= crate::json::DEPTH_BITS);
+    let start = crate::json::ws(body, 0);
+    crate::json::skip(body, start, depth_max)
+        .is_some_and(|end| crate::json::ws(body, end) == body.len())
 }
 
 /// Why a request is refused before any money is held.

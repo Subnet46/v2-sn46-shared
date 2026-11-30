@@ -93,6 +93,8 @@ pub enum Failure {
     Client(ClientFault),
     /// Output began, then the stream broke.
     Interrupted(FaultSide),
+    /// The customer went away before any output. Nobody is told anything (G6).
+    CustomerLeft,
     Internal(InternalFault),
 }
 
@@ -129,6 +131,7 @@ impl Failure {
             Self::Client(_) => "client_fault",
             Self::Interrupted(FaultSide::Miner) => "interrupted_miner",
             Self::Interrupted(FaultSide::Router) => "interrupted_router",
+            Self::CustomerLeft => "customer_left",
             Self::Internal(InternalFault::MoneyStore) => "internal_money_store",
             Self::Internal(InternalFault::Registry) => "internal_registry",
             Self::Internal(InternalFault::Bug) => "internal_bug",
@@ -143,9 +146,10 @@ impl Failure {
     ///   wrong one;
     /// - when every slot was busy the customer is told to slow down (429); when attempts timed out,
     ///   504; any other mix, 503. Which miner or provider failed, and why, is never said;
-    /// - an internal fault is a 500 with no detail.
-    pub fn public(&self) -> PublicError {
-        match self {
+    /// - an internal fault is a 500 with no detail;
+    /// - a customer who left is told nothing: `None`.
+    pub fn public(&self) -> Option<PublicError> {
+        let public = match self {
             Self::Auth(
                 AuthFailure::Missing
                 | AuthFailure::Malformed
@@ -188,10 +192,12 @@ impl Failure {
             },
             Self::Client(fault) => PublicError::Rejected(fault.clone()),
             Self::Interrupted(FaultSide::Miner | FaultSide::Router) => PublicError::Interrupted,
+            Self::CustomerLeft => return None,
             Self::Internal(
                 InternalFault::MoneyStore | InternalFault::Registry | InternalFault::Bug,
             ) => PublicError::Internal,
-        }
+        };
+        Some(public)
     }
 }
 
@@ -375,9 +381,13 @@ impl PublicError {
         }
     }
 
-    /// The HTTP status when the error is the whole response.
-    pub fn status(&self) -> u16 {
-        self.face().status
+    /// The HTTP status when the error is the whole response. `None` for `Interrupted`, which only
+    /// ever travels as an event inside a stream whose head already said 200 (G6).
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Interrupted => None,
+            _ => Some(self.face().status),
+        }
     }
 
     /// Seconds for the `Retry-After` header. Every refusal a client may retry carries one
@@ -467,6 +477,7 @@ pub const SCRUBBED_MAX_CHARS: usize = 300;
 /// Names that must never appear in what a customer reads: every provider, common spellings, and
 /// words that would describe how we serve.
 const HIDDEN: &[&str] = &[
+    // Every launch provider (`Provider::scrub_names`; a test keeps the two in step).
     "deepinfra",
     "deep infra",
     "cheaperinference",
@@ -474,12 +485,38 @@ const HIDDEN: &[&str] = &[
     "surplusintelligence",
     "surplus intelligence",
     "surplus",
+    "openscale",
+    "open scale",
+    "libertai",
+    "libert.ai",
+    "libert ai",
+    "fireworks",
+    "engy",
+    "inference.net",
+    "inferencenet",
+    "kuzco",
+    "telnyx",
+    "nearai",
+    "near.ai",
+    "near ai",
+    "near-ai",
+    "primeintellect",
+    "prime intellect",
+    "prime-intellect",
+    "redpill",
+    "red pill",
+    "phala",
+    "opencode",
+    "open code",
+    "nanogpt",
+    "nano-gpt",
+    "nano gpt",
+    // Other gateways and hosts, and words that would describe how we serve.
     "runware",
     "openrouter",
     "togetherai",
     "together.ai",
     "together ai",
-    "fireworks",
     "novita",
     "nebius",
     "chutes",
@@ -624,6 +661,22 @@ impl fmt::Debug for Scrubbed {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn every_provider_name_is_hidden() {
+        for provider in crate::ids::Provider::ALL {
+            assert!(!provider.scrub_names().is_empty(), "{provider:?} has no scrub names");
+            for name in provider.scrub_names() {
+                assert!(HIDDEN.contains(name), "{name} ({provider:?}) is not hidden");
+                let scrubbed = Scrubbed::from_provider(
+                    &format!("error from {name}: try later"),
+                    Model::DeepSeekV41Flash,
+                    "",
+                );
+                assert!(!scrubbed.as_str().to_ascii_lowercase().contains(name), "{name} survived");
+            }
+        }
+    }
     use super::*;
     use crate::units::{Amount, Units};
 
@@ -661,8 +714,12 @@ mod tests {
                 ],
             },
             Failure::NotServed { attempts: vec![] },
+            Failure::NotServed {
+                attempts: vec![(p, A::ByRouter), (p, A::Abandoned), (p, A::BrokeStream)],
+            },
             Failure::Interrupted(FaultSide::Miner),
             Failure::Interrupted(FaultSide::Router),
+            Failure::CustomerLeft,
         ];
         v.extend(
             [
@@ -744,16 +801,20 @@ mod tests {
             ),
         ];
         for (e, status, body) in cases {
-            assert_eq!((e.status(), e.to_json().as_str()), (status, body));
+            assert_eq!((e.status(), e.to_json().as_str()), (Some(status), body));
         }
         let mut sse = Vec::new();
         PublicError::Interrupted.write_sse(&mut sse);
         assert_eq!(sse, b"data: {\"error\":{\"message\":\"upstream stream interrupted\",\"type\":\"upstream_error\"}}\n\n");
         // and the relay's retry hints
-        assert_eq!(Failure::Overloaded(Overload::Global).public().retry_after_secs(), Some(5));
+        assert_eq!(
+            Failure::Overloaded(Overload::Global).public().unwrap().retry_after_secs(),
+            Some(5)
+        );
         assert_eq!(
             Failure::NotServed { attempts: vec![(Provider::Surplus, AttemptFailure::Unavailable)] }
                 .public()
+                .unwrap()
                 .retry_after_secs(),
             Some(30)
         );
@@ -765,21 +826,25 @@ mod tests {
         let mut labels = std::collections::BTreeSet::new();
         for f in &failures {
             labels.insert(f.label());
-            let public = f.public();
+            let Some(public) = f.public() else {
+                assert_eq!(*f, Failure::CustomerLeft, "only a customer who left is told nothing");
+                continue;
+            };
             let json = public.to_json();
             let v: serde_json::Value =
                 serde_json::from_str(&json).unwrap_or_else(|e| panic!("{f:?}: {e}: {json}"));
             assert!(v["error"]["message"].as_str().is_some_and(|m| !m.is_empty()), "{json}");
             assert!(v["error"]["type"].is_string());
             assert!(
-                (400..600).contains(&public.status()) || public == PublicError::Interrupted,
+                public.status().is_some_and(|s| (400..600).contains(&s))
+                    || public == PublicError::Interrupted,
                 "{f:?}"
             );
             let lower = json.to_ascii_lowercase();
             for hidden in HIDDEN {
                 assert!(!lower.contains(hidden), "{f:?} leaks {hidden:?}: {json}");
             }
-            if matches!(public.status(), 429 | 503 | 504) {
+            if matches!(public.status(), Some(429 | 503 | 504)) {
                 assert!(
                     public.retry_after_secs().is_some(),
                     "{f:?}: a retriable refusal without Retry-After"
@@ -798,7 +863,7 @@ mod tests {
         let faces: std::collections::BTreeSet<String> = every_failure()
             .iter()
             .filter(|f| matches!(f, Failure::Auth(_)))
-            .map(|f| f.public().to_json())
+            .map(|f| f.public().unwrap().to_json())
             .collect();
         assert_eq!(faces.len(), 1);
     }
@@ -810,20 +875,20 @@ mod tests {
             attempts: vec![(p, AttemptFailure::Busy { retry_after_secs: Some(60) })],
         };
         assert_eq!(
-            busy.public(),
+            busy.public().unwrap(),
             PublicError::TooManyRequests { retry_after_secs: 5 },
             "the provider's own retry hint is not passed on"
         );
         let broke = Failure::NotServed { attempts: vec![(p, AttemptFailure::AccountRefused)] };
         let attested = Failure::NotServed { attempts: vec![(p, AttemptFailure::IdentityChanged)] };
         assert_eq!(
-            broke.public(),
-            attested.public(),
+            broke.public().unwrap(),
+            attested.public().unwrap(),
             "an empty provider account and a failed attestation look alike"
         );
         assert_eq!(
-            Failure::Interrupted(FaultSide::Miner).public(),
-            Failure::Interrupted(FaultSide::Router).public()
+            Failure::Interrupted(FaultSide::Miner).public().unwrap(),
+            Failure::Interrupted(FaultSide::Router).public().unwrap()
         );
     }
 
@@ -869,11 +934,13 @@ mod tests {
             kind: ClientFaultKind::InvalidParameter,
             message: Scrubbed::from_provider("\"temperature\" must be <= 2\t(got 9)", m, ""),
         })
-        .public();
+        .public()
+        .unwrap();
         assert_eq!(
             shown.to_json(),
             r#"{"error":{"message":"\"temperature\" must be <= 2 (got 9)","type":"invalid_request_error","code":"invalid_parameter"}}"#
         );
-        assert_eq!(shown.status(), 400);
+        assert_eq!(shown.status(), Some(400));
+        assert_eq!(PublicError::Interrupted.status(), None, "only ever inside a stream (G6)");
     }
 }

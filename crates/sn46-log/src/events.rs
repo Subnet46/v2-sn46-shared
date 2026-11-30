@@ -2,7 +2,8 @@
 //! service adds to its own enum. `ALL` is what the catalogue is generated from.
 
 use sn46_types::ids::{
-    AttemptNo, Block, CustomerId, EpochId, Hotkey, Provider, ProxyIdentity, RequestId, SlotId, Uid,
+    AttemptNo, Block, CustomerId, EpochId, Hotkey, Provider, ProxyIdentity, RequestId,
+    RouterInstance, SlotId, Uid,
 };
 use sn46_types::outcome::{AttemptFailure, FaultSide};
 use sn46_types::units::{Charge, Owed};
@@ -159,12 +160,99 @@ events! {
         LogDropped {
             lines: u64,
         } => Error, "log lines dropped", serious(Severity::Warning, "log_dropped"), 1;
+        // The request lifecycle, from the flow machine (G14).
+
+        /// The customer went away before any output.
+        CustomerGone {
+            rid: RequestId, stage: &'static str,
+        } => Info, "customer went away before output", routine(600), 50;
+        /// The request ended while its hold was still being taken. The flow then asks the wallet
+        /// to abandon the hold (`Action::AbandonHold`), which frees it at once.
+        HoldAbandoned {
+            rid: RequestId,
+        } => Warn, "request ended while its hold was being taken", routine(5), 5;
+        /// A hold arrived that this request could not use: wrong request, or a second one.
+        StrayHold {
+            rid: RequestId, held_for: RequestId,
+        } => Error, "stray hold released", serious(Severity::Warning, "stray_hold"), 5;
+        /// The provider's usage block was impossible; our own count was billed.
+        ImpossibleUsage {
+            rid: RequestId, slot: SlotId, provider: Provider, prompt: u64, cached: u64,
+            completion: u64, reasoning: u64,
+        } => Warn, "provider reported impossible token counts", routine(10), 5;
+        /// A stream was reported complete although nothing reached the customer.
+        EmptyAnswer {
+            rid: RequestId, slot: SlotId, provider: Provider,
+        } => Warn, "complete answer with no bytes", routine(10), 5;
+        /// The upstream sent more before its first token than we hold back.
+        PendingOverflow {
+            rid: RequestId, slot: SlotId, provider: Provider, bytes: u64,
+        } => Warn, "too much sent before the first token", routine(10), 5;
+        /// A stream carried more bytes than any answer may: cut as the miner's fault.
+        AnswerTooLong {
+            rid: RequestId, slot: SlotId, provider: Provider, bytes: u64,
+        } => Warn, "stream longer than any answer", routine(5), 5;
+        /// The ledger had already settled this request id.
+        SettledTwice {
+            rid: RequestId,
+        } => Error, "request id settled twice", serious(Severity::Critical, "settled_twice"), 5;
+        /// The ledger's numbers differ from the ones computed here.
+        SettleMismatch {
+            rid: RequestId, computed_charged: u64, stored_charged: u64, computed_owed: u64,
+            stored_owed: u64,
+        } => Error,
+            "settlement differs from the computed one",
+            serious(Severity::Critical, "settle_mismatch"),
+            5;
+        /// The request ended before the wallet answered its settle or release.
+        CloseUnconfirmed {
+            rid: RequestId, op: &'static str,
+        } => Warn, "request ended before the wallet answered", routine(5), 5;
+        /// The whole answer reached the customer but no report followed: billed by our count.
+        ReportMissing {
+            rid: RequestId, slot: SlotId, provider: Provider,
+        } => Warn, "answer delivered without a report", routine(20), 5;
+        // Hedges, recovery, the control snapshot and the canary build (P0, P1).
+        /// A second attempt was sent while the first had produced nothing (ADR 0014).
+        HedgeFired {
+            rid: RequestId, slot: SlotId, provider: Provider, after_ms: u32,
+        } => Info, "hedge sent", routine(600), 50;
+        /// A hedge's losing attempt; its prompt is paid by us.
+        HedgeLost {
+            rid: RequestId, slot: SlotId, provider: Provider, owed: Owed,
+        } => Info, "hedge lost and paid by us", routine(600), 50;
+        /// A settlement lost in a router crash was rebuilt from a proxy's completion memory.
+        SettlementRecovered {
+            rid: RequestId, attempt: AttemptNo, provider: Provider, owed: Owed,
+        } => Warn, "settlement recovered from a proxy", routine(5), 20;
+        /// The control snapshot is older than the alarm line; the last one is still used.
+        SnapshotStale {
+            version: u64, age_secs: u64,
+        } => Error, "control snapshot is stale", serious(Severity::Warning, "snapshot_stale"), 1;
+        /// A newer control snapshot was verified and swapped in.
+        SnapshotApplied {
+            version: u64, proxies: u32,
+        } => Info, "control snapshot applied", Class::Ignore, 5;
+        /// This router's delegation ends soon and has not been renewed.
+        DelegationExpiring {
+            instance: RouterInstance, secs_left: u64,
+        } => Error,
+            "router delegation expires soon",
+            serious(Severity::Warning, "delegation_expiry"),
+            1;
+        /// A debug assertion failed in the canary build: the request failed, the process goes on.
+        CanaryAssert {
+            place: &'static str, line: u32,
+        } => Error,
+            "assertion failed in the canary build",
+            serious(Severity::Critical, "canary_assert"),
+            5;
     }
 }
 
 events! {
     /// Attestation and registration, on the control plane.
-    pub enum ControlEvent in "sn46_router::control" {
+    pub enum ControlEvent in "sn46_control" {
         /// Every minute: the registry at a glance.
         ControlHeartbeat {
             miners: u32, attested: u32, slots_live: u32, slots_cooling: u32, slots_rejected: u32,
@@ -210,6 +298,33 @@ events! {
         SlotRejected {
             slot: SlotId, provider: Provider, why: &'static str,
         } => Info, "slot rejected at probe", routine(60), 20;
+        /// A miner deregistered, by command or on chain. Its dust is written off.
+        ProxyDeregistered {
+            hotkey: Hotkey, why: &'static str,
+        } => Info, "miner deregistered", routine(60), 20;
+        /// One canary failure on a slot.
+        CanaryFlagged {
+            slot: SlotId, provider: Provider,
+        } => Warn, "slot flagged by a canary", routine(20), 20;
+        /// Three canary failures in a row: the slot is excluded in the snapshot.
+        SlotExcluded {
+            hotkey: Hotkey, provider: Provider,
+        } => Warn, "slot excluded after canary failures", routine(10), 20;
+        /// A passing canary put an excluded slot back.
+        SlotRestored {
+            hotkey: Hotkey, provider: Provider,
+        } => Info, "slot restored after a passing canary", Class::Ignore, 20;
+        /// The issuer's delegation from the root ends soon: Niki must sign a new one.
+        IssuerExpiring {
+            secs_left: u64,
+        } => Error,
+            "issuer delegation expires soon",
+            serious(Severity::Critical, "issuer_expiry"),
+            1;
+        /// A new snapshot was signed and published.
+        SnapshotPublished {
+            version: u64, proxies: u32,
+        } => Info, "snapshot published", Class::Ignore, 5;
         /// A payee's hotkey belongs to the subnet owner's coldkey: the chain would burn its pay.
         PayeeOwnedByOwner {
             hotkey: Hotkey, uid: Uid,
@@ -281,6 +396,36 @@ events! {
             5;
         /// The chain node did not answer.
         ChainUnavailable { detail: Detail } => Warn, "chain unavailable", routine(20), 1;
+        /// The burn row went back on chain after a failure (ADR 0009).
+        BurnRowRestored {
+            epoch: EpochId, why: &'static str,
+        } => Error, "burn row restored", serious(Severity::Warning, "burn_restored"), 1;
+        /// The row read back from the chain is not the row that was sent.
+        ReadBackMismatch {
+            epoch: EpochId,
+        } => Error,
+            "row read back differs from the row sent",
+            serious(Severity::Critical, "read_back"),
+            1;
+        /// A carried balance below one weight step was written off (P2).
+        DustWrittenOff {
+            epoch: EpochId, hotkey: Hotkey, amount: Owed, why: &'static str,
+        } => Info, "dust written off", routine(600), 50;
+        /// The chain credited more than was claimed, beyond the alarm line.
+        ExcessCredit {
+            epoch: EpochId, permille: u32,
+        } => Error,
+            "chain credited more than claimed",
+            serious(Severity::Warning, "excess_credit"),
+            1;
+        /// The burn-only watchdog is alive and sees the primary.
+        SecondSubmitterHeartbeat {
+            head: Block, primary_seen_blocks_ago: u32,
+        } => Info, "watchdog heartbeat", Class::Ignore, 1;
+        /// An epoch's watermark was recorded at close.
+        WatermarkRecorded {
+            epoch: EpochId, to_seq: u64,
+        } => Info, "epoch watermark recorded", Class::Ignore, 1;
     }
 }
 
@@ -308,13 +453,71 @@ events! {
         ProviderCut {
             slot: u16, provider: Provider, events: u32,
         } => Warn, "provider stream cut", routine(60), 20;
+        /// The completion memory was full and dropped its oldest entries.
+        CompletionEvicted {
+            entries: u64,
+        } => Warn, "completion memory evicted entries", routine(5), 1;
+        /// Keys found to share one provider limit were merged into one group.
+        GroupLearned {
+            provider: Provider, group: u16, keys: u32,
+        } => Info, "keys merged into one group", routine(60), 5;
+        /// A group's learned capacity changed.
+        GroupCapacityChanged {
+            provider: Provider, group: u16, capacity: u32,
+        } => Info, "group capacity changed", Class::Ignore, 20;
+        /// A newer revocation list was accepted.
+        RevocationApplied {
+            version: u64, keys: u32,
+        } => Info, "revocation list applied", Class::Ignore, 1;
+        /// A key was closed for a while after a refusal.
+        KeyClosed {
+            provider: Provider, group: u16, status: u16, for_secs: u32,
+        } => Warn, "provider key closed", routine(30), 5;
+    }
+}
+
+events! {
+    /// The independent auditor of epoch summaries.
+    pub enum AuditEvent in "sn46_audit" {
+        /// A summary was recomputed and matched; the ok was signed.
+        AuditOk { epoch: EpochId, lines: u32 } => Info, "summary audited ok", Class::Ignore, 1;
+        /// A summary did not match what the auditor recomputed. The burn row stays.
+        AuditFail {
+            epoch: EpochId, why: &'static str,
+        } => Error, "summary failed its audit", serious(Severity::Critical, "audit_fail"), 1;
+    }
+}
+
+events! {
+    /// The ledger's sweeper, replay and reconciliation.
+    pub enum LedgerEvent in "sn46_ledger" {
+        /// A dead router's lease waits for its spool to be replayed.
+        LeaseStranded {
+            router: RouterInstance, customer: CustomerId, amount: Charge,
+        } => Error,
+            "lease stranded on a dead router",
+            serious(Severity::Warning, "lease_stranded"),
+            5;
+        /// A dead router's leases were reclaimed after its spool was replayed.
+        SweepReclaimed {
+            router: RouterInstance, leases: u32, amount: Charge,
+        } => Info, "dead router leases reclaimed", routine(60), 5;
+        /// A wallet does not equal what its deposits and settlements add up to.
+        ReconcileMismatch {
+            customer: CustomerId, stored: u64, computed: u64,
+        } => Error, "wallet differs from its journal", serious(Severity::Critical, "reconcile"), 5;
     }
 }
 
 /// Every event of every service, by the watcher module that reads it.
 pub const ALL: &[(&str, &[EventSpec])] = &[
     ("router", RouterEvent::SPECS),
-    ("router", ControlEvent::SPECS),
+    ("control", ControlEvent::SPECS),
     ("signer", EpochEvent::SPECS),
     ("proxy", ProxyEvent::SPECS),
+    ("audit", AuditEvent::SPECS),
+    ("ledger", LedgerEvent::SPECS),
 ];
+
+/// The watcher modules, one catalogue file each.
+pub const MODULES: &[&str] = &["router", "control", "signer", "proxy", "audit", "ledger"];

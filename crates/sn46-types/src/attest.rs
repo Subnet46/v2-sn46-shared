@@ -2,8 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AttemptNo, ProxyIdentity, RequestId, SlotNo, UnixMillis, UnixSecs};
-use crate::upstream::Dispatch;
+use crate::ids::{
+    AttemptNo, CustomerId, Payee, ProxyIdentity, RateVersion, RequestId, RouterInstance, SlotNo,
+    Uid, UnixMillis, UnixSecs,
+};
+use crate::money::Funding;
+use crate::upstream::{Billing, Dispatch};
 
 /// A TDX measurement register: 48 bytes (SHA-384).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,9 +153,11 @@ pub enum Route {
 
 /// What the router signs for every attempt and the proxy checks before it calls a provider.
 ///
-/// A fixed 96-byte record, so the signed bytes ARE the wire bytes: no canonical JSON, nothing to
-/// disagree about. It names its destination, so it is useless at another proxy; it expires, so it
-/// is useless later; and the proxy keeps a replay cache for its lifetime (experiment A).
+/// A fixed 120-byte record, so the signed bytes ARE the wire bytes: no canonical JSON, nothing to
+/// disagree about. It names its destination, so it is useless at another proxy; it names its payee,
+/// so it is useless at a proxy registered to another hotkey; it expires, so it is useless later;
+/// and the proxy keeps a replay cache for its lifetime (experiment A, P0 §1). It also carries the
+/// billing fields a proxy keeps in its completion memory (P0 §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Envelope {
     pub destination: ProxyIdentity,
@@ -162,15 +168,21 @@ pub struct Envelope {
     /// The output limit the proxy must write into the body.
     pub limit_tokens: u32,
     pub stream: bool,
+    pub hedge: bool,
     pub body_sha256: [u8; 32],
     /// Whole seconds: the wire carries four bytes, and the value in memory is exactly the value on
     /// the wire.
     pub expires_at: UnixSecs,
+    pub payee: Payee,
+    pub billing: Billing,
 }
 
-pub const ENVELOPE_LEN: usize = 96;
+pub const ENVELOPE_LEN: usize = 120;
 const OUTPUT_LIMIT_MAX: u32 = crate::request::OutputLimit::MAX;
-const ENVELOPE_MAGIC: [u8; 2] = *b"E1";
+const ENVELOPE_MAGIC: [u8; 2] = *b"E2";
+const FLAG_HEDGE: u8 = 1;
+const FLAG_HOUSE: u8 = 2;
+const FLAGS_KNOWN: u8 = FLAG_HEDGE | FLAG_HOUSE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EnvelopeError {
@@ -178,8 +190,12 @@ pub enum EnvelopeError {
     Malformed,
     #[error("bad signature")]
     Signature,
+    #[error("signer not delegated, expired or revoked")]
+    Delegation,
     #[error("signed for another proxy")]
     Destination,
+    #[error("signed for another hotkey")]
+    Payee,
     #[error("expired")]
     Expired,
     #[error("already used")]
@@ -211,16 +227,22 @@ impl Envelope {
             slot: d.slot.no,
             limit_tokens: d.limit.tokens(),
             stream: d.stream,
+            hedge: d.hedge,
             body_sha256,
             expires_at,
+            payee: d.payee,
+            billing: d.billing,
         };
         debug_assert!(envelope.limit_tokens >= 1);
+        debug_assert!(envelope.billing.prompt_bound >= 1);
         debug_assert_eq!(envelope.destination, to.identity());
         envelope
     }
 
-    /// Layout, big-endian integers: magic(2) route(1) attempt(1) slot(2) stream(1) zero(1) limit(4)
-    /// expiry in seconds(4) request(16) destination(32) body hash(32) = 96 bytes.
+    /// Layout, big-endian integers: magic(2) route(1) attempt(1) slot(2) stream(1) flags(1)
+    /// limit(4) expiry in seconds(4) request(16) destination(32) body hash(32) customer(8)
+    /// rate(4) prompt bound(4) router(2) payee uid(2) funding(1) zero(3) = 120 bytes. Flags: bit 0
+    /// hedge, bit 1 the payee is the house (its uid bytes are then zero).
     pub fn to_bytes(&self) -> [u8; ENVELOPE_LEN] {
         let mut b = [0u8; ENVELOPE_LEN];
         b[0..2].copy_from_slice(&ENVELOPE_MAGIC);
@@ -228,12 +250,22 @@ impl Envelope {
         b[3] = self.attempt.get();
         b[4..6].copy_from_slice(&self.slot.get().to_be_bytes());
         b[6] = u8::from(self.stream);
-        b[7] = 0;
+        let (house, uid) = match self.payee {
+            Payee::Uid(uid) => (0, uid.get()),
+            Payee::House => (FLAG_HOUSE, 0),
+        };
+        b[7] = (if self.hedge { FLAG_HEDGE } else { 0 }) | house;
         b[8..12].copy_from_slice(&self.limit_tokens.to_be_bytes());
         b[12..16].copy_from_slice(&self.expires_at.get().to_be_bytes());
         b[16..32].copy_from_slice(&self.request.to_bytes());
         b[32..64].copy_from_slice(&self.destination.0);
         b[64..96].copy_from_slice(&self.body_sha256);
+        b[96..104].copy_from_slice(&self.billing.customer.get().to_be_bytes());
+        b[104..108].copy_from_slice(&self.billing.rate.get().to_be_bytes());
+        b[108..112].copy_from_slice(&self.billing.prompt_bound.to_be_bytes());
+        b[112..114].copy_from_slice(&self.billing.router.get().to_be_bytes());
+        b[114..116].copy_from_slice(&uid.to_be_bytes());
+        b[116] = self.billing.funding.code();
         // Pair: what was written reads back as the same envelope. The reader makes the mirror
         // check.
         debug_assert_eq!(Self::decode(&b), Ok(*self));
@@ -241,8 +273,9 @@ impl Envelope {
     }
 
     /// Parses a record. Every byte is checked: unknown route, zero attempt or slot, a flag other
-    /// than 0 or 1 and non-zero padding are all refused, so two different byte strings never
-    /// decode to the same envelope.
+    /// than 0 or 1, unknown flag bits, an impossible limit or prompt bound, an unknown pot, a
+    /// house payee with a uid, and non-zero padding are all refused, so two different byte
+    /// strings never decode to the same envelope.
     pub fn from_bytes(b: &[u8; ENVELOPE_LEN]) -> Result<Self, EnvelopeError> {
         let envelope = Self::decode(b)?;
         // Pair: one envelope, one encoding.
@@ -251,29 +284,37 @@ impl Envelope {
     }
 
     fn decode(b: &[u8; ENVELOPE_LEN]) -> Result<Self, EnvelopeError> {
-        if b[0..2] != ENVELOPE_MAGIC {
-            return Err(EnvelopeError::Malformed);
+        let bad = EnvelopeError::Malformed;
+        if b[0..2] != ENVELOPE_MAGIC || b[2] != Route::ChatCompletions as u8 {
+            return Err(bad);
         }
-        if b[2] != Route::ChatCompletions as u8 {
-            return Err(EnvelopeError::Malformed);
-        }
-        if b[6] > 1 {
-            return Err(EnvelopeError::Malformed);
-        }
-        if b[7] != 0 {
-            return Err(EnvelopeError::Malformed);
+        if b[6] > 1 || b[7] & !FLAGS_KNOWN != 0 || b[117..120] != [0, 0, 0] {
+            return Err(bad);
         }
         // The output limit obeys the same range as `OutputLimit` (found by the lifecycle hunt: 0
         // and 65,537 decoded, although "every byte is checked").
         let limit_tokens = u32::from_be_bytes([b[8], b[9], b[10], b[11]]);
-        if limit_tokens == 0 {
-            return Err(EnvelopeError::Malformed);
+        if limit_tokens == 0 || limit_tokens > OUTPUT_LIMIT_MAX {
+            return Err(bad);
         }
-        if limit_tokens > OUTPUT_LIMIT_MAX {
-            return Err(EnvelopeError::Malformed);
+        let prompt_bound = u32::from_be_bytes([b[108], b[109], b[110], b[111]]);
+        if prompt_bound == 0 {
+            return Err(bad);
         }
-        let attempt = AttemptNo::from_wire(b[3]).ok_or(EnvelopeError::Malformed)?;
-        let slot = SlotNo::new(u16::from_be_bytes([b[4], b[5]])).ok_or(EnvelopeError::Malformed)?;
+        let uid = u16::from_be_bytes([b[114], b[115]]);
+        let payee = if b[7] & FLAG_HOUSE != 0 {
+            if uid != 0 {
+                return Err(bad);
+            }
+            Payee::House
+        } else {
+            Payee::Uid(Uid::new(uid))
+        };
+        let attempt = AttemptNo::from_wire(b[3]).ok_or(bad)?;
+        let slot = SlotNo::new(u16::from_be_bytes([b[4], b[5]])).ok_or(bad)?;
+        let funding = Funding::from_code(b[116]).ok_or(bad)?;
+        let mut customer = [0u8; 8];
+        customer.copy_from_slice(&b[96..104]);
         let mut request = [0u8; 16];
         request.copy_from_slice(&b[16..32]);
         let mut destination = [0u8; 32];
@@ -288,23 +329,31 @@ impl Envelope {
             slot,
             limit_tokens,
             stream: b[6] == 1,
+            hedge: b[7] & FLAG_HEDGE != 0,
             body_sha256,
             expires_at: UnixSecs::new(u32::from_be_bytes([b[12], b[13], b[14], b[15]])),
+            payee,
+            billing: Billing {
+                customer: CustomerId::new(u64::from_be_bytes(customer)),
+                rate: RateVersion::new(u32::from_be_bytes([b[104], b[105], b[106], b[107]])),
+                funding,
+                router: RouterInstance::new(u16::from_be_bytes([b[112], b[113]])),
+                prompt_bound,
+            },
         })
     }
 }
 
 crate::static_check!(
-    ENVELOPE_LEN == 2 + 1 + 1 + 2 + 1 + 1 + 4 + 4 + 16 + 32 + 32,
+    ENVELOPE_LEN == 2 + 1 + 1 + 2 + 1 + 1 + 4 + 4 + 16 + 32 + 32 + 8 + 4 + 4 + 2 + 2 + 1 + 3,
     "the layout adds up"
 );
 
 pub trait EnvelopeSigner: Send + Sync {
-    /// Signs the 96 wire bytes. The signature travels beside them in a header.
+    /// Signs the 120 wire bytes. The signature travels beside them in a header.
     fn sign(&self, envelope: &[u8; ENVELOPE_LEN]) -> [u8; 64];
 }
 
-/// The proxy's side. `own` is the proxy's identity for this boot.
 /// An envelope as it arrives: its wire bytes and the signature over them.
 #[derive(Debug, Clone, Copy)]
 pub struct SignedEnvelope<'a> {
@@ -313,22 +362,19 @@ pub struct SignedEnvelope<'a> {
 }
 
 pub trait EnvelopeVerifier: Send + Sync {
-    /// Signature, destination, expiry, body hash and replay, in that order; fails closed. Run after
-    /// the body is read and before any provider call. `own` is the proxy's identity for this
-    /// boot.
-    fn verify(
+    /// Whether `signature` is `key`'s over the envelope's wire bytes. The rest of the checks, in
+    /// their order, are `sn46-hop`'s acceptor's; this is the one part that needs cryptography.
+    fn valid(
         &self,
-        signed: SignedEnvelope<'_>,
-        body: &[u8],
-        own: ProxyIdentity,
-        now: UnixSecs,
-    ) -> Result<Envelope, EnvelopeError>;
+        key: &crate::trust::PublicKey,
+        envelope: &[u8; ENVELOPE_LEN],
+        signature: &[u8; 64],
+    ) -> bool;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::CustomerId;
     use crate::request::{Admitted, Caller};
     use std::num::NonZeroU32;
 
@@ -363,6 +409,15 @@ mod tests {
             stream: a.stream(),
             limit: a.limit(),
             body: a.body().clone(),
+            billing: Billing {
+                customer: CustomerId::new(77),
+                rate: RateVersion::new(3),
+                funding: Funding::Promo,
+                router: RouterInstance::new(2),
+                prompt_bound: 40,
+            },
+            payee: Payee::Uid(Uid::new(12)),
+            hedge: true,
         };
         Envelope::for_attempt(&attested(), &d, [7; 32], UnixSecs::new(1_764_000_000))
     }
@@ -371,22 +426,41 @@ mod tests {
     fn the_wire_bytes_round_trip_exactly() {
         let e = envelope();
         let b = e.to_bytes();
-        assert_eq!(b.len(), 96);
+        assert_eq!(b.len(), 120);
         assert_eq!(Envelope::from_bytes(&b).unwrap(), e);
         assert_eq!((e.attempt.get(), e.slot.get(), e.limit_tokens, e.stream), (2, 5, 64, true));
+        assert_eq!(
+            (e.hedge, e.payee, e.billing.prompt_bound),
+            (true, Payee::Uid(Uid::new(12)), 40)
+        );
+        let house = Envelope { payee: Payee::House, hedge: false, ..e };
+        assert_eq!(Envelope::from_bytes(&house.to_bytes()).unwrap(), house);
     }
 
     #[test]
     fn no_malformed_record_decodes() {
         let good = envelope().to_bytes();
-        for (i, v) in [(0usize, b'X'), (2, 9), (3, 0), (4, 0), (6, 2), (7, 1)] {
+        // magic, route, attempt, slot, stream flag, unknown flag bit, prompt bound, pot, padding
+        for (i, v) in
+            [(0usize, b'X'), (2, 9), (3, 0), (4, 0), (6, 2), (7, 4), (111, 0), (116, 9), (119, 1)]
+        {
             let mut b = good;
             b[i] = v;
             if i == 4 {
                 b[5] = 0; // slot 0
             }
+            if i == 111 {
+                b[108..111].copy_from_slice(&[0, 0, 0]); // prompt bound 0
+            }
             assert_eq!(Envelope::from_bytes(&b), Err(EnvelopeError::Malformed), "byte {i}");
         }
+    }
+
+    #[test]
+    fn a_house_payee_carries_no_uid() {
+        let mut b = Envelope { payee: Payee::House, ..envelope() }.to_bytes();
+        b[115] = 1;
+        assert_eq!(Envelope::from_bytes(&b), Err(EnvelopeError::Malformed));
     }
 
     #[test]

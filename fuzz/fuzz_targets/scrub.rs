@@ -29,8 +29,9 @@ fuzz_target!(|input: (&str, &str)| {
     // Scrubbing something already scrubbed changes nothing more that matters: still clean.
     let twice = Scrubbed::from_provider(text, Model::DeepSeekV41Flash, "");
     assert!(twice.as_str().chars().count() <= SCRUBBED_MAX_CHARS);
-    let public =
-        Failure::Client(ClientFault { kind: ClientFaultKind::Other, message: scrubbed }).public();
+    let public = Failure::Client(ClientFault { kind: ClientFaultKind::Other, message: scrubbed })
+        .public()
+        .expect("a client fault is told to the customer");
     let json = public.to_json();
     let parsed: serde_json::Value =
         serde_json::from_str(&json).expect("the error body is valid JSON");

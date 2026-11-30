@@ -16,6 +16,9 @@ use crate::{LogValue, Opt, write_time};
 pub enum End {
     Completed,
     Cancelled,
+    /// The customer left before any output: not charged (G13, C5). Shares status 499 with a
+    /// cancellation after output, so it needs its own word.
+    Abandoned,
     InterruptedMiner,
     InterruptedRouter,
     NotServed,
@@ -27,6 +30,7 @@ impl End {
         match self {
             Self::Completed => "completed",
             Self::Cancelled => "cancelled",
+            Self::Abandoned => "abandoned",
             Self::InterruptedMiner => "interrupted_miner",
             Self::InterruptedRouter => "interrupted_router",
             Self::NotServed => "not_served",
@@ -80,8 +84,31 @@ pub struct Access {
     pub funding: Option<&'static str>,
     /// The build that served it.
     pub build: &'static str,
+    /// Whether a hedge raced this request, and which side served (ADR 0014).
+    pub hedge: Hedge,
     /// Every stage and attempt of the request.
     pub trace: Trace,
+}
+
+/// A request's hedge, as the access line names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hedge {
+    #[default]
+    None,
+    /// The hedge was sent; the first attempt served.
+    FirstWon,
+    /// The hedge was sent and served.
+    HedgeWon,
+}
+
+impl Hedge {
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::None => "-",
+            Self::FirstWon => "first",
+            Self::HedgeWon => "hedge",
+        }
+    }
 }
 
 impl Access {
@@ -131,6 +158,13 @@ impl Access {
             Some(r) => out.push_str(r.label()),
             None => out.push('-'),
         }
+        self.v2_fields(out);
+        self.trace.write(out);
+    }
+
+    /// The fields v2 adds after v1's, in a fixed order.
+    fn v2_fields(&self, out: &mut String) {
+        use std::fmt::Write;
         out.push_str(" slot=");
         Opt(self.slot).write(out);
         out.push_str(" cached=");
@@ -157,6 +191,8 @@ impl Access {
         Opt(self.funding).write(out);
         out.push_str(" build=");
         self.build.write(out);
-        self.trace.write(out);
+        out.push_str(" hedge=");
+        out.push_str(self.hedge.word());
+        debug_assert!(out.contains(" hedge="), "the v2 fields end with the hedge");
     }
 }

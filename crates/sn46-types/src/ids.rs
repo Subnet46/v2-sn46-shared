@@ -141,42 +141,137 @@ impl<'de, R: Role> Deserialize<'de> for Account<R> {
 
 /// The providers a proxy may call. A closed list: the egress table is compiled into the attested
 /// image, so adding a provider is a code change and a new approved image, never configuration
-/// (experiment A).
+/// (experiment A). Which of them carry traffic is the snapshot's whitelist, not this list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     DeepInfra,
     CheaperInference,
     Surplus,
+    OpenScale,
+    LibertAi,
+    Fireworks,
+    Engy,
+    InferenceNet,
+    Telnyx,
+    NearAi,
+    PrimeIntellect,
+    RedPill,
+    OpenCode,
+    NanoGpt,
+    /// A fake provider for load tests and rehearsals. Only in dev builds: the release image and the
+    /// release router cannot name it.
+    #[cfg(feature = "dev")]
+    Fake,
 }
 
+/// The number of real providers.
+pub const PROVIDERS_REAL: usize = 14;
+
 impl Provider {
-    pub const ALL: [Self; 3] = [Self::DeepInfra, Self::CheaperInference, Self::Surplus];
+    /// Every real provider. `Fake` is never in it, so nothing that walks the list reaches the fake.
+    pub const ALL: [Self; PROVIDERS_REAL] = [
+        Self::DeepInfra,
+        Self::CheaperInference,
+        Self::Surplus,
+        Self::OpenScale,
+        Self::LibertAi,
+        Self::Fireworks,
+        Self::Engy,
+        Self::InferenceNet,
+        Self::Telnyx,
+        Self::NearAi,
+        Self::PrimeIntellect,
+        Self::RedPill,
+        Self::OpenCode,
+        Self::NanoGpt,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DeepInfra => "deepinfra",
             Self::CheaperInference => "cheaperinference",
             Self::Surplus => "surplus",
+            Self::OpenScale => "openscale",
+            Self::LibertAi => "libertai",
+            Self::Fireworks => "fireworks",
+            Self::Engy => "engy",
+            Self::InferenceNet => "inferencenet",
+            Self::Telnyx => "telnyx",
+            Self::NearAi => "nearai",
+            Self::PrimeIntellect => "primeintellect",
+            Self::RedPill => "redpill",
+            Self::OpenCode => "opencode",
+            Self::NanoGpt => "nanogpt",
+            #[cfg(feature = "dev")]
+            Self::Fake => "fake",
         }
     }
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.as_str() == s)
-    }
-}
 
-impl Provider {
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::every().find(|p| p.as_str() == s)
+    }
+
     /// A stable number for binary records. Never reused, never renumbered.
     pub const fn code(self) -> u8 {
         match self {
             Self::DeepInfra => 1,
             Self::CheaperInference => 2,
             Self::Surplus => 3,
+            Self::OpenScale => 4,
+            Self::LibertAi => 5,
+            Self::Fireworks => 6,
+            Self::Engy => 7,
+            Self::InferenceNet => 8,
+            Self::Telnyx => 9,
+            Self::NearAi => 10,
+            Self::PrimeIntellect => 11,
+            Self::RedPill => 12,
+            Self::OpenCode => 13,
+            Self::NanoGpt => 14,
+            #[cfg(feature = "dev")]
+            Self::Fake => FAKE_PROVIDER_CODE,
         }
     }
+
     pub fn from_code(code: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|provider| provider.code() == code)
+        Self::every().find(|provider| provider.code() == code)
+    }
+
+    /// Every spelling of the provider's name a customer must never read (lower case). The
+    /// `Scrubbed` hidden list contains all of them (a test checks it).
+    pub const fn scrub_names(self) -> &'static [&'static str] {
+        match self {
+            Self::DeepInfra => &["deepinfra", "deep infra"],
+            Self::CheaperInference => &["cheaperinference", "cheaper inference"],
+            Self::Surplus => &["surplusintelligence", "surplus intelligence", "surplus"],
+            Self::OpenScale => &["openscale", "open scale"],
+            Self::LibertAi => &["libertai", "libert.ai", "libert ai"],
+            Self::Fireworks => &["fireworks"],
+            Self::Engy => &["engy"],
+            Self::InferenceNet => &["inference.net", "inferencenet", "kuzco"],
+            Self::Telnyx => &["telnyx"],
+            Self::NearAi => &["nearai", "near.ai", "near ai", "near-ai"],
+            Self::PrimeIntellect => &["primeintellect", "prime intellect", "prime-intellect"],
+            Self::RedPill => &["redpill", "red pill", "phala"],
+            Self::OpenCode => &["opencode", "open code"],
+            Self::NanoGpt => &["nanogpt", "nano-gpt", "nano gpt"],
+            #[cfg(feature = "dev")]
+            Self::Fake => &[],
+        }
+    }
+
+    /// Every provider this build knows: the real ones, and `Fake` in a dev build.
+    fn every() -> impl Iterator<Item = Self> {
+        let all = Self::ALL.into_iter();
+        #[cfg(feature = "dev")]
+        let all = all.chain([Self::Fake]);
+        all
     }
 }
+
+/// Reserved for the dev-only fake provider; no real provider ever takes it.
+pub const FAKE_PROVIDER_CODE: u8 = 255;
 
 /// The models we serve. Decision: one launch model, DeepSeek V4.1 Flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -263,9 +358,20 @@ numeric_id!(
     Netuid(u16)
 );
 numeric_id!(
+    /// One router process, as named in its delegation.
+    RouterInstance(u16)
+);
+numeric_id!(
     /// A registered neuron on a subnet.
     Uid(u16)
 );
+/// Who is paid for an attempt: a miner's UID, or our own `house` proxy, which is paid nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Payee {
+    Uid(Uid),
+    House,
+}
+
 numeric_id!(
     /// A block height.
     Block(u64)
@@ -449,6 +555,13 @@ impl EpochId {
         }
         earlier.end < self.start
     }
+    /// True when `self` starts the block after `earlier` ends, on the same subnet: the next
+    /// epoch, with none skipped (work of epoch N is paid in N+1, ADR 0009).
+    pub fn immediately_follows(&self, earlier: &Self) -> bool {
+        self.network == earlier.network
+            && self.netuid == earlier.netuid
+            && earlier.end.get().checked_add(1) == Some(self.start.get())
+    }
 }
 
 #[cfg(test)]
@@ -502,6 +615,11 @@ mod tests {
         assert!(e(200, 100).is_none());
         assert!(e(201, 300).unwrap().follows(&e(101, 200).unwrap()));
         assert!(!e(150, 300).unwrap().follows(&e(101, 200).unwrap()));
+        assert!(e(201, 300).unwrap().immediately_follows(&e(101, 200).unwrap()));
+        assert!(
+            !e(202, 300).unwrap().immediately_follows(&e(101, 200).unwrap()),
+            "one block skipped"
+        );
     }
 
     #[test]

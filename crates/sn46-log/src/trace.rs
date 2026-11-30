@@ -59,9 +59,11 @@ impl Stage {
     }
 }
 
-/// What the proxy measured for an attempt, sent back with its report. Proxies run in miners'
-/// enclaves, so this is how their side of the story reaches our logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// What the proxy measured for an attempt, sent back in its `sn46-meta` report (P0 §2). Proxies
+/// run in miners' enclaves, so this is how their side of the story reaches our logs, and the
+/// control plane's speed factors come from `ttft_ms` and `tokens_per_sec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyTimings {
     /// Envelope verified.
     pub verified_micros: u32,
@@ -75,6 +77,10 @@ pub struct ProxyTimings {
     pub provider_status: u16,
     /// Whether the provider connection was reused.
     pub reused_connection: bool,
+    /// Provider time to first token, in milliseconds.
+    pub ttft_ms: u32,
+    /// Output tokens per second after the first token; 0 when too short to measure.
+    pub tokens_per_sec: u32,
 }
 
 /// One attempt, as the router saw it.
@@ -91,6 +97,8 @@ pub struct AttemptMark {
     pub failure: Option<AttemptFailure>,
     /// Whether the connection to the proxy was reused.
     pub reused_connection: bool,
+    /// This attempt was the hedge, raced beside the one before it (ADR 0014).
+    pub hedge: bool,
     pub proxy: Option<ProxyTimings>,
 }
 
@@ -225,16 +233,21 @@ impl Trace {
                 None => out.push_str("ok"),
             }
             out.push_str(if a.reused_connection { "/warm" } else { "/cold" });
+            if a.hedge {
+                out.push_str("/hedge");
+            }
             if let Some(p) = &a.proxy {
                 let _ = write!(
                     out,
-                    "/p:{}:{}:{}:{}:{}:{}",
+                    "/p:{}:{}:{}:{}:{}:{}:{}:{}",
                     p.verified_micros,
                     p.connected_micros,
                     p.headers_micros,
                     p.first_token_micros,
                     p.provider_status,
-                    if p.reused_connection { "warm" } else { "cold" }
+                    if p.reused_connection { "warm" } else { "cold" },
+                    p.ttft_ms,
+                    p.tokens_per_sec
                 );
             }
         }

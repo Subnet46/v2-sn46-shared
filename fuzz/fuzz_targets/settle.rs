@@ -3,10 +3,11 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use sn46_types::ids::{
-    CustomerId, Hotkey, KeyId, Model, Provider, RateVersion, RequestId, SlotId, SlotNo,
+    AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId, SlotId,
+    SlotNo, Uid,
 };
-use sn46_types::money::{Funding, Hold};
-use sn46_types::outcome::{FaultSide, Served, Settlement};
+use sn46_types::money::{Funding, HeldTerms};
+use sn46_types::outcome::{AttemptFacts, FaultSide, Served, Settlement};
 use sn46_types::request::Caller;
 use sn46_types::units::{Amount, PerToken, Rate, RateCard, TokenCounts, Tokens, Units};
 
@@ -38,7 +39,7 @@ fuzz_target!(|input: Input| {
     let caller = Caller { customer: CustomerId::new(1), key: KeyId::new(1) };
     let funding = if input.promo { Funding::Promo } else { Funding::Cash };
     let held = Amount::new(Units::new(input.held));
-    let hold = Hold::issued_by_wallet(RequestId::from_random(7), caller, held, card, funding);
+    let hold = HeldTerms::new(RequestId::from_random(7), caller, held, card, funding);
     let served = match input.outcome % 5 {
         0 => Served::Completed { provider: tokens, ours: None },
         1 => Served::CompletedUncounted { ours: tokens },
@@ -47,7 +48,17 @@ fuzz_target!(|input: Input| {
         _ => Served::Interrupted { side: FaultSide::Router, delivered: tokens },
     };
     let slot = SlotId { hotkey: Hotkey::from_public_key([9; 32]), no: SlotNo::new(1).unwrap() };
-    let settled = Settlement::new(hold, slot, Provider::DeepInfra, served).compute();
+    let facts = AttemptFacts {
+        attempt: AttemptNo::FIRST,
+        payee: Payee::Uid(Uid::new(1)),
+        slot: Some(slot),
+        group: 1,
+        provider: Provider::DeepInfra,
+        ttft_ms: 0,
+        tokens_per_sec: 0,
+        hedge: sn46_types::record::HedgeRole::None,
+    };
+    let settled = Settlement::new(hold, facts, served).compute();
     assert!(settled.charged.units() <= held.units());
     assert_eq!(
         settled.charged.units().get() + settled.shortfall.units().get(),

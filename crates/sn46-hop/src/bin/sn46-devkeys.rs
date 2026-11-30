@@ -1,0 +1,151 @@
+//! `sn46-devkeys <dir> [--house https://host:port] [--provider name]... [--version N]`
+//!
+//! Writes a throwaway trust setup for the local stack and the build steps before the control plane
+//! exists (P1 item 13): fresh random seeds for a test root, an issuer, a router and the control
+//! plane; the issuer, router and control delegations; a signed, empty revocation list; and a
+//! snapshot listing only the `house` proxy, signed by the control key. Dev builds only (the `dev`
+//! feature); a release build has no such binary. Every file is mode 600 in a mode-700 directory,
+//! and existing files are never overwritten.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sn46_hop::kit::{House, Kit, Seeds, sample_os};
+use sn46_types::ids::{Provider, UnixSecs};
+
+/// What went wrong, said once on stderr.
+#[derive(Debug)]
+enum Failed {
+    Usage(&'static str),
+    Io(io::Error),
+    Kit(sn46_hop::kit::KitError),
+    Key(sn46_hop::crypto::KeyError),
+}
+
+struct Args {
+    dir: PathBuf,
+    house: String,
+    providers: Vec<Provider>,
+    version: u64,
+}
+
+fn args() -> Result<Args, Failed> {
+    let mut it = std::env::args().skip(1);
+    let dir = it.next().ok_or(Failed::Usage("a directory"))?;
+    let mut out = Args {
+        dir: PathBuf::from(dir),
+        house: "https://house.local:8443".to_owned(),
+        providers: Vec::new(),
+        version: 1,
+    };
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or(Failed::Usage("a value after every flag"))?;
+        match flag.as_str() {
+            "--house" => out.house = value,
+            "--provider" => {
+                out.providers
+                    .push(Provider::parse(&value).ok_or(Failed::Usage("a known provider"))?);
+            }
+            "--version" => out.version = value.parse().map_err(|_| Failed::Usage("a number"))?,
+            _ => return Err(Failed::Usage("--house, --provider or --version")),
+        }
+    }
+    if out.providers.is_empty() {
+        out.providers.push(Provider::Surplus);
+    }
+    debug_assert!(!out.providers.is_empty());
+    Ok(out)
+}
+
+fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(name))
+        .map_err(Failed::Io)?;
+    file.write_all(bytes).map_err(Failed::Io)
+}
+
+fn hex(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2).saturating_add(1));
+    for b in bytes {
+        out.extend_from_slice(format!("{b:02x}").as_bytes());
+    }
+    out.push(b'\n');
+    debug_assert_eq!(out.len(), bytes.len().saturating_mul(2).saturating_add(1));
+    out
+}
+
+fn run() -> Result<(), Failed> {
+    let args = args()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = UnixSecs::new(u32::try_from(now).unwrap_or(u32::MAX));
+    let seeds = Seeds::random().map_err(Failed::Key)?;
+    let kit = Kit::new(&seeds, now).map_err(Failed::Kit)?;
+    let snapshot = kit
+        .house_snapshot(&House {
+            version: args.version,
+            now,
+            endpoint: &args.house,
+            providers: &args.providers,
+            os: sample_os(0),
+            image: [0; 32],
+        })
+        .map_err(Failed::Kit)?;
+    fs::create_dir_all(&args.dir).map_err(Failed::Io)?;
+    fs::set_permissions(&args.dir, fs::Permissions::from_mode(0o700)).map_err(Failed::Io)?;
+    let d = args.dir.as_path();
+    for (name, seed) in [
+        ("root", seeds.root),
+        ("issuer", seeds.issuer),
+        ("router", seeds.router),
+        ("control", seeds.control),
+    ] {
+        write_new(d, &format!("{name}.seed"), &seed)?;
+    }
+    write_new(d, "root.pub", &hex(&kit.root_public()))?;
+    for (name, link) in [("issuer", kit.issuer), ("router", kit.router), ("control", kit.control)] {
+        let mut bytes = link.delegation.to_bytes().to_vec();
+        bytes.extend_from_slice(&link.signature);
+        write_new(d, &format!("{name}.delegation"), &bytes)?;
+    }
+    let mut revocations = kit.revocations.list.to_bytes();
+    revocations.extend_from_slice(&kit.revocations.signature);
+    write_new(d, "revocations.bin", &revocations)?;
+    let wire = snapshot.to_bytes();
+    debug_assert_eq!(sn46_hop::signed::SignedSnapshot::from_bytes(&wire).as_ref(), Ok(&snapshot));
+    write_new(d, "snapshot.bin", &wire)?;
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "dev trust kit written to {} (root {})",
+        d.display(),
+        String::from_utf8_lossy(&hex(&kit.root_public())).trim()
+    )
+    .map_err(Failed::Io)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failed) => {
+            let mut err = io::stderr().lock();
+            let _ = match failed {
+                Failed::Usage(what) => writeln!(
+                    err,
+                    "usage: sn46-devkeys <dir> [--house URL] [--provider name]... [--version N]: \
+                     needs {what}"
+                ),
+                Failed::Io(e) => writeln!(err, "sn46-devkeys: {e}"),
+                Failed::Kit(e) => writeln!(err, "sn46-devkeys: {e}"),
+                Failed::Key(e) => writeln!(err, "sn46-devkeys: {e}"),
+            };
+            ExitCode::FAILURE
+        }
+    }
+}

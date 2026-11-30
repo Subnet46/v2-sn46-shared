@@ -15,8 +15,11 @@ arbitrary = { version = "1", features = ["derive"] }
 bytes = "1"
 libfuzzer-sys = "0.4"
 serde_json = "1"
+sn46-hop = { path = "../crates/sn46-hop", features = ["dev"] }
 sn46-log = { path = "../crates/sn46-log" }
 sn46-types = { path = "../crates/sn46-types" }
+# The spool record's checksum, to patch it in.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # Fuzzing is where debug_assert! earns its keep: optimised code, assertions and overflow checks on.
 [profile.release]
@@ -72,3 +75,51 @@ path = "fuzz_targets/log_line.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "spool_record"
+path = "fuzz_targets/spool_record.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "delegation"
+path = "fuzz_targets/delegation.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "snapshot"
+path = "fuzz_targets/snapshot.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "summary_canonical"
+path = "fuzz_targets/summary_canonical.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "replay_model"
+path = "fuzz_targets/replay_model.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hop_meta"
+path = "fuzz_targets/hop_meta.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hop_bodies"
+path = "fuzz_targets/hop_bodies.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hop_accept"
+path = "fuzz_targets/hop_accept.rs"
+test = false
+doc = false

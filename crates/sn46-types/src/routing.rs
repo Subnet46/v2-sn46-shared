@@ -17,6 +17,11 @@ pub enum SlotHealth {
     Cooling {
         until: UnixMillis,
     },
+    /// Half-open: one probe is out, and the slot is skipped until it answers or its deadline
+    /// passes (routing T2).
+    Probing {
+        until: UnixMillis,
+    },
     /// Taken out by us or by the miner; in-flight streams finish.
     Draining,
     /// The proxy's attestation no longer verifies or its identity changed.
@@ -27,7 +32,7 @@ impl SlotHealth {
     pub fn usable(&self, now: UnixMillis) -> bool {
         match self {
             Self::Healthy | Self::Suspect { .. } => true,
-            Self::Cooling { until } => *until <= now,
+            Self::Cooling { until } | Self::Probing { until } => *until <= now,
             Self::Draining | Self::Unattested => false,
         }
     }
@@ -48,19 +53,35 @@ pub struct SlotView {
     /// Slots known to share one provider-side limit (several keys on one account): a 429 on one
     /// cools all (experiment D: two such slots are one slot of capacity).
     pub limit_group: Option<u32>,
+    /// The proxy's group the slot belongs to, valid for that proxy's boot (P0 §3).
+    pub group: u16,
+    /// The group's capacity as last learned (from the proxy under R1).
+    pub capacity: u32,
+    /// The speed factor the control plane published for this miner and provider (R2; T3).
+    pub speed: SpeedStep,
 }
 
-/// The order in which to try slots for one request.
-///
-/// Decision: spread traffic, prefer faster slots, keep a conversation on the same slot for cache
-/// hits, and move only when that slot fails. The prototype's rule (experiment K): weighted
-/// rendezvous hashing on the affinity key over usable slots, weight by speed tier, slots above 1.5x
-/// mean load skipped. It spread 1,500 conversations 25/25/24/26% and limited a miner failure to 26%
-/// of live streams, where fastest-first had put 77% on one miner.
-pub trait Selector: Send + Sync {
-    /// Writes the order into `out` (cleared first), so the hot path reuses one buffer and allocates
-    /// nothing. `out` never holds more than `SLOTS_MAX` entries, and never the same slot twice.
-    fn order(&self, query: RouteQuery, slots: &[SlotView], out: &mut Vec<SlotId>);
+/// A speed factor in the coarse steps the control plane publishes (R2, P0 §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SpeedStep {
+    Half,
+    ThreeQuarters,
+    One,
+    OneAndAQuarter,
+    OneAndAHalf,
+}
+
+impl SpeedStep {
+    /// The factor in thousandths.
+    pub const fn permille(self) -> u32 {
+        match self {
+            Self::Half => 500,
+            Self::ThreeQuarters => 750,
+            Self::One => 1_000,
+            Self::OneAndAQuarter => 1_250,
+            Self::OneAndAHalf => 1_500,
+        }
+    }
 }
 
 /// What is being routed.
@@ -74,42 +95,144 @@ pub struct RouteQuery {
 /// Most slots a router tracks: 256 UIDs with 8 slots for each of 3 providers.
 pub const SLOTS_MAX: u32 = 256 * 8 * 3;
 
-/// Limits applied before selecting. Refusals carry `Retry-After` (experiment F: retrying clients
-/// produced 294,000 refusals in 15 s without it).
+/// The limits a router runs every request under, as configured. Turned into
+/// [`AdmissionLimits`] once, at start-up, where every rule below is checked (G8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdmissionLimits {
+#[serde(deny_unknown_fields)]
+pub struct AdmissionSpec {
     pub global_in_flight: u32,
     pub per_customer_in_flight: u32,
     /// Attempts per request, the first included.
     pub max_attempts: u8,
-    /// Time allowed for response headers and the first token before an attempt counts as failed.
+    /// Time allowed one attempt for response headers and the first token.
     pub first_token_timeout_ms: u32,
+    /// Time allowed for the first token across all attempts (R14: 60 s, v1's limit).
+    pub first_token_total_ms: u32,
     /// A customer reading slower than this per chunk is disconnected (experiment F: slow readers
     /// hold a slot).
     pub write_timeout_ms: u32,
-    /// On shutdown, how long live streams may finish before they are cut. Cut streams are settled
-    /// as interrupted on our side before the process exits (experiment K: the prototype lost
-    /// them).
+    /// On shutdown, how long live streams may finish before they are cut. Above the longest
+    /// stream (M9: 15 min, so 16 min).
     pub drain_secs: u32,
+    /// Longest silence once output has begun (O11: 120 s, as v1).
+    pub stream_idle_timeout_ms: u32,
+    /// Bytes held back before the first token of a stream.
+    pub pending_bytes_max: u32,
+    /// Largest non-stream answer held before it is written whole (O11: 4 MiB).
+    pub json_bytes_max: u32,
+    /// Most bytes one stream may carry: a stream that never reports must still end.
+    pub answer_bytes_max: u64,
+    /// With no first token after this long, the head of a stream is sent with keep-alives (v1: 8
+    /// s; ADR 0014).
+    pub header_hold_ms: u32,
+    /// Interval of `: keep-alive` comments while the head is held open (v1: 5 s).
+    pub keep_alive_ms: u32,
+    /// The hedge fires this long after the first attempt, plus a prompt-size allowance (5 s; ADR
+    /// 0014).
+    pub hedge_base_ms: u32,
 }
 
+/// Admission limits that passed every rule. The only way to get one is [`AdmissionLimits::new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionLimits(AdmissionSpec);
+
+/// Why configured limits cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("an admission limit of zero")]
-pub struct ZeroLimit;
+pub enum LimitsError {
+    /// Zero attempts: no request could ever be served.
+    #[error("zero attempts")]
+    NoAttempts,
+    /// A zero cap, timeout or interval refuses or cuts every request.
+    #[error("an admission limit of zero")]
+    Zero,
+    /// A stream could not even carry what is held back before its first token.
+    #[error("a stream may carry less than is held back before its first token")]
+    AnswerBelowPending,
+    /// One attempt may wait longer for its first token than all attempts together.
+    #[error("one attempt may wait longer than all attempts together")]
+    AttemptAboveTotal,
+    /// The head would be held open past the last moment a first token may come.
+    #[error("the head is held open past the total first-token wait")]
+    HoldAboveTotal,
+}
 
 impl AdmissionLimits {
-    /// Every limit must be at least one: zero attempts, a zero timeout or a zero cap would refuse
-    /// or cut every request (found by two hunts: `max_attempts: 0` was representable). Called
-    /// where limits are loaded, before they are used.
-    pub fn validate(&self) -> Result<(), ZeroLimit> {
+    pub fn new(spec: AdmissionSpec) -> Result<Self, LimitsError> {
+        if spec.max_attempts == 0 {
+            return Err(LimitsError::NoAttempts);
+        }
         let all = [
-            self.global_in_flight,
-            self.per_customer_in_flight,
-            u32::from(self.max_attempts),
-            self.first_token_timeout_ms,
-            self.write_timeout_ms,
-            self.drain_secs,
+            spec.global_in_flight,
+            spec.per_customer_in_flight,
+            spec.first_token_timeout_ms,
+            spec.first_token_total_ms,
+            spec.write_timeout_ms,
+            spec.drain_secs,
+            spec.stream_idle_timeout_ms,
+            spec.pending_bytes_max,
+            spec.json_bytes_max,
+            spec.header_hold_ms,
+            spec.keep_alive_ms,
+            spec.hedge_base_ms,
         ];
-        if all.contains(&0) { Err(ZeroLimit) } else { Ok(()) }
+        if all.contains(&0) {
+            return Err(LimitsError::Zero);
+        }
+        if spec.answer_bytes_max < u64::from(spec.pending_bytes_max) {
+            return Err(LimitsError::AnswerBelowPending);
+        }
+        if spec.first_token_timeout_ms > spec.first_token_total_ms {
+            return Err(LimitsError::AttemptAboveTotal);
+        }
+        if spec.header_hold_ms >= spec.first_token_total_ms {
+            return Err(LimitsError::HoldAboveTotal);
+        }
+        let limits = Self(spec);
+        limits.debug_check();
+        Ok(limits)
+    }
+
+    pub const fn spec(&self) -> &AdmissionSpec {
+        &self.0
+    }
+    pub const fn max_attempts(&self) -> u8 {
+        self.0.max_attempts
+    }
+    pub const fn first_token_timeout_ms(&self) -> u32 {
+        self.0.first_token_timeout_ms
+    }
+    pub const fn first_token_total_ms(&self) -> u32 {
+        self.0.first_token_total_ms
+    }
+    pub const fn stream_idle_timeout_ms(&self) -> u32 {
+        self.0.stream_idle_timeout_ms
+    }
+    pub const fn pending_bytes_max(&self) -> u32 {
+        self.0.pending_bytes_max
+    }
+    pub const fn json_bytes_max(&self) -> u32 {
+        self.0.json_bytes_max
+    }
+    pub const fn answer_bytes_max(&self) -> u64 {
+        self.0.answer_bytes_max
+    }
+    pub const fn header_hold_ms(&self) -> u32 {
+        self.0.header_hold_ms
+    }
+    pub const fn keep_alive_ms(&self) -> u32 {
+        self.0.keep_alive_ms
+    }
+    pub const fn hedge_base_ms(&self) -> u32 {
+        self.0.hedge_base_ms
+    }
+
+    pub fn debug_check(&self) {
+        let s = &self.0;
+        debug_assert!(s.max_attempts >= 1);
+        debug_assert!(s.first_token_timeout_ms >= 1 && s.stream_idle_timeout_ms >= 1);
+        debug_assert!(s.pending_bytes_max >= 1 && s.json_bytes_max >= 1);
+        debug_assert!(s.answer_bytes_max >= u64::from(s.pending_bytes_max));
+        debug_assert!(s.first_token_timeout_ms <= s.first_token_total_ms);
+        debug_assert!(s.header_hold_ms < s.first_token_total_ms);
     }
 }

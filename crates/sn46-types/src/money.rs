@@ -1,47 +1,74 @@
 //! Customer money. The seam whose implementation is still open.
 
-use std::future::Future;
-
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{Model, RequestId};
-use crate::outcome::Settlement;
 use crate::request::Caller;
 use crate::units::{Charge, Owed, RateCard};
 
 /// What paid for a request. Decision: free credit is on us and miners are paid regardless, so this
 /// never caps miner pay; it decides which upstream serves (promo traffic goes to our own keys) and
 /// feeds reporting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Funding {
     Cash,
     Promo,
+    /// The control plane's canary customer: on us, like promo, but served by miners so their
+    /// slots are tested (P5).
+    Canary,
 }
 
-/// Money set aside for one request. It is not `Clone` and has no public constructor for callers:
-/// the only way to get one is [`Wallets::hold`], and the only things to do with it are
-/// [`Wallets::settle`] (through a [`Settlement`]) or [`Wallets::release`]. Both take it by value,
-/// so a hold cannot be settled twice, settled and released, or settled without having been taken.
-#[must_use = "settle or release a hold, or the money stays locked until the sweeper runs"]
-#[derive(Debug)]
-pub struct Hold {
+impl Funding {
+    /// A stable number for binary records. Never reused, never renumbered.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Cash => 1,
+            Self::Promo => 2,
+            Self::Canary => 3,
+        }
+    }
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Cash),
+            2 => Some(Self::Promo),
+            3 => Some(Self::Canary),
+            _ => None,
+        }
+    }
+}
+
+/// The terms of money set aside for one request: who, how much, at which rate, from which pot.
+/// Plain data. The hold itself, which can be settled or released only once, is
+/// `sn46_wallet::book::Hold`, issued by the wallet alone (wallet T2, C17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldTerms {
     request: RequestId,
     caller: Caller,
     amount: Charge,
     rate: RateCard,
     funding: Funding,
+    /// The wallet's number for this hold, unique on one router: two holds for one request id are
+    /// told apart by it (G4). 0 until a wallet issues it.
+    issue: u64,
 }
 
-impl Hold {
-    /// For `Wallets` implementations only, after the money has actually been set aside.
-    pub fn issued_by_wallet(
+impl HeldTerms {
+    pub const fn new(
         request: RequestId,
         caller: Caller,
         amount: Charge,
         rate: RateCard,
         funding: Funding,
     ) -> Self {
-        Self { request, caller, amount, rate, funding }
+        Self { request, caller, amount, rate, funding, issue: 0 }
+    }
+    /// The same terms with the wallet's issue number.
+    #[must_use]
+    pub const fn issued(self, issue: u64) -> Self {
+        Self { issue, ..self }
+    }
+    pub const fn issue(&self) -> u64 {
+        self.issue
     }
     pub const fn request(&self) -> RequestId {
         self.request
@@ -59,12 +86,6 @@ impl Hold {
     pub const fn funding(&self) -> Funding {
         self.funding
     }
-}
-
-#[derive(Debug)]
-pub enum HoldOutcome {
-    Held(Hold),
-    Insufficient { available: Charge },
 }
 
 /// What a settlement did.
@@ -114,42 +135,6 @@ pub enum MoneyError {
     Unavailable,
 }
 
-/// Admission and settlement of customer money.
-///
-/// Required of every implementation (experiment D):
-/// - `hold` never overdraws, however many callers race;
-/// - `settle` writes the charge, the usage row and the miner's claim atomically, keyed by the
-///   request id, so a retry after a lost reply returns the stored result;
-/// - after a crash, holds nobody will settle are returned.
-///
-/// Which implementation (experiments F, G, L). The first customer is one account, so nearly every
-/// hold hits the same balance, and that decides it:
-/// - a database write per hold cannot work: on one hot row, throughput is about one over the commit
-///   flush time, shared by holds and settles, however many routers there are (it collapsed above
-///   about 60 requests a second on a disk with a 3-7 ms flush, and a 1 ms network hop alone limits
-///   a transaction to about 165 a second);
-/// - Redis is fast and exact for the hold but loses acknowledged charges on a crash unless every
-///   write is flushed, which costs 6-15 ms;
-/// - what held up: each router LEASES a slice of a balance from the durable ledger and admits
-///   against it in memory (under 0.01 ms, zero overdraft, a database crash invisible to customers
-///   for the life of the lease), and settlements go to a local append-only spool that is replayed
-///   into the ledger in batches (two SIGKILL runs with 200,000 and 400,000 records: none lost, none
-///   duplicated).
-///
-/// The cost of leasing is stranded money: an idle router's slice is unavailable to the others until
-/// it is returned or expires, which matters only for a nearly empty wallet.
-pub trait Wallets: Send + Sync {
-    fn hold(
-        &self,
-        request: RequestId,
-        caller: Caller,
-        amount: Charge,
-        rate: RateCard,
-    ) -> impl Future<Output = Result<HoldOutcome, MoneyError>> + Send;
-    fn settle(&self, s: Settlement) -> impl Future<Output = Result<Settled, MoneyError>> + Send;
-    fn release(&self, hold: Hold) -> impl Future<Output = Result<(), MoneyError>> + Send;
-}
-
 /// The rate card in force. Read on every request, so implementations keep it in memory (`RateCard`
 /// is `Copy`).
 pub trait Rates: Send + Sync {
@@ -163,51 +148,17 @@ pub trait Rates: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     pub customer: crate::ids::CustomerId,
-    pub amount: Charge,
-    pub expires_at: crate::ids::UnixMillis,
-    /// Increases with every lease the ledger grants this router for this customer: fences a late
-    /// return.
-    pub token: u64,
-}
-
-/// The durable ledger as a router sees it: leases out, settlements in.
-pub trait LeaseLedger: Send + Sync {
-    /// Ask for up to `want` more. Granted less (or zero) when the balance is short.
-    fn lease(
-        &self,
-        customer: crate::ids::CustomerId,
-        want: Charge,
-    ) -> impl Future<Output = Result<Lease, MoneyError>> + Send;
-    /// Give back what was not used.
-    fn give_back(
-        &self,
-        lease: Lease,
-        unused: Charge,
-    ) -> impl Future<Output = Result<(), MoneyError>> + Send;
-    /// Write a batch of settlements. Idempotent per request id, so a spool replayed after a crash
-    /// is harmless.
-    fn record(
-        &self,
-        batch: &[SettlementRecord],
-    ) -> impl Future<Output = Result<(), MoneyError>> + Send;
-}
-
-/// Everything the ledger writes for one finished request: who, what, at which rate, and the
-/// amounts. This is what crosses from a router to the ledger, so it carries the request id that
-/// makes the write idempotent (found by the wallet hunt: `Settled` alone has no identity).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettlementRecord {
-    pub request: RequestId,
-    pub caller: Caller,
-    pub slot: crate::ids::SlotId,
-    pub provider: crate::ids::Provider,
-    pub model: Model,
-    pub rate: crate::ids::RateVersion,
-    pub tokens: crate::units::Tokens,
-    pub counted_by: crate::units::CountSource,
+    /// The pot it was cut from: one lease per pot (M15).
     pub funding: Funding,
-    /// The lease this was admitted against.
-    pub lease_token: u64,
-    pub settled: Settled,
-    pub settled_at: crate::ids::UnixMillis,
+    pub amount: Charge,
+    /// How long the router may admit against it, in milliseconds from the moment the router
+    /// receives it, on the router's monotonic clock. Never a wall-clock time, so a clock step
+    /// cannot expire every lease at once (O3).
+    pub lifetime_millis: u32,
+    /// The ledger's id for the lease. Increases with every lease the ledger grants this router
+    /// for this customer: fences a late return.
+    pub token: u64,
+    /// The router's id for the call that asked for it; asking again with the same id returns this
+    /// grant, never a second one (O4).
+    pub call_id: u64,
 }

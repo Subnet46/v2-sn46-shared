@@ -1,0 +1,14 @@
+# Generated from sn46-log's event declarations for module "audit". Do not edit:
+# change the events and regenerate (the test `catalogue_is_up_to_date` checks this file).
+
+[[rule]]
+starts = "summary audited ok"
+field = "event=AuditOk"
+class = "ignore"
+
+[[rule]]
+starts = "summary failed its audit"
+field = "event=AuditFail"
+class = "serious"
+severity = "critical"
+check = "audit_fail"
