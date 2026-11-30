@@ -24,8 +24,10 @@ const META_PREFIX: &[u8] = b": sn46-meta v1 ";
 pub const META_BYTES_MAX: usize = 2_048;
 /// Longest finish reason kept.
 pub const FINISH_BYTES_MAX: usize = 32;
-/// Most groups one proxy reports: 14 providers with 8 keys each.
-pub const GROUPS_MAX: usize = 14 * 8;
+/// Most keys a proxy holds per provider (`SN46_KEYS_<PROVIDER>`, P4).
+pub const KEYS_PER_PROVIDER_MAX: usize = 8;
+/// Most groups one proxy reports: every real provider with its most keys, one group each.
+pub const GROUPS_MAX: usize = sn46_types::ids::PROVIDERS_REAL * KEYS_PER_PROVIDER_MAX;
 /// Most entries in one page of completions.
 pub const COMPLETIONS_PAGE_MAX: usize = 1_000;
 /// Longest JSON body of any kind here.
