@@ -423,6 +423,24 @@ impl AcceptorShards {
         true
     }
 
+    /// [`Acceptor::authorize_query`] under the first shard: every shard holds the same root,
+    /// identity and revocation list, and a query uses no replay memory.
+    pub fn authorize_query(
+        &self,
+        query: &[u8; crate::format::QUERY_LEN],
+        signature: &[u8; 64],
+        presented: (&SignedDelegation, &SignedDelegation),
+        now: UnixSecs,
+    ) -> Result<crate::format::CompletionsQuery, Refusal> {
+        let Some(first) = self.shards.first() else { return Err(Refusal::Malformed) };
+        lock(first).authorize_query(query, signature, presented, now)
+    }
+
+    /// The version of the revocation list every shard holds.
+    pub fn revocation_version(&self) -> u64 {
+        self.shards.first().map_or(0, |first| lock(first).revocations().version())
+    }
+
     /// Live replay entries over all shards.
     pub fn live(&self) -> u64 {
         self.shards.iter().map(|s| u64::from(lock(s).cache().live())).sum()
