@@ -2,7 +2,7 @@
 //! what broke.
 
 use sn46_types::attest::{ENVELOPE_LEN, Envelope, EnvelopeError};
-use sn46_types::epoch::{ConsensusMode, Pool, PoolInputs, RowError, RowShape, WeightRow};
+use sn46_types::epoch::{ConsensusMode, Pool, PoolInputs, RowError, WeightRow};
 use sn46_types::ids::{EpochId, Model, Provider, Uid, UnixMillis};
 use sn46_types::request::{AffinityKey, OutputLimit};
 use sn46_types::routing::{AdmissionLimits, AdmissionSpec, LimitsError};
@@ -47,46 +47,40 @@ fn an_envelope_with_an_impossible_output_limit_does_not_decode() {
 }
 
 #[test]
-fn a_yuma_row_is_stored_in_the_shape_the_chain_keeps() {
+fn a_row_is_stored_in_the_shape_the_chain_keeps_in_both_modes() {
     // Claims 600,000 + 300,000 of a pool of 1,000,000: the largest entry is 65,535 and the row does
-    // not sum to it.
+    // not sum to it. Yuma stores it unchanged; Null stores it as sent and pays the same shares
+    // (P1).
     let entries = vec![(uid(1), 65_535), (uid(2), 32_767)];
-    assert_eq!(
-        WeightRow::new(entries.clone(), (uid(0), 10_923)),
-        Err(RowError::Sum),
-        "not a raw row"
-    );
-    let row = WeightRow::for_mode(ConsensusMode::Yuma, entries, (uid(0), 10_923)).unwrap();
-    assert_eq!(row.shape(), RowShape::MaxIsFull);
-    // A row that sums to 65,535 but whose largest entry is smaller would be rescaled by Yuma:
-    // refused there.
-    let raw = vec![(uid(1), 20_000), (uid(2), 20_000)];
-    assert_eq!(
-        WeightRow::for_mode(ConsensusMode::Yuma, raw.clone(), (uid(0), 25_535)),
-        Err(RowError::NotMaxUpscaled)
-    );
-    assert!(WeightRow::for_mode(ConsensusMode::Null, raw, (uid(0), 25_535)).is_ok());
-    // The dead-man row is valid in both modes.
-    let burn = WeightRow::all_burn(ConsensusMode::Yuma, uid(0));
-    assert_eq!(
-        WeightRow::for_mode(ConsensusMode::Yuma, vec![], (uid(0), u16::MAX)).unwrap().burn(),
-        burn.burn()
-    );
+    for mode in [ConsensusMode::Yuma, ConsensusMode::Null] {
+        let row = WeightRow::for_mode(mode, entries.clone(), (uid(0), 10_923)).unwrap();
+        assert_eq!((row.mode(), row.largest()), (mode, u16::MAX));
+        // A row that sums to 65,535 but whose largest entry is smaller would be rescaled by Yuma,
+        // and paid at a coarser step under Null: refused in both.
+        let raw = vec![(uid(1), 20_000), (uid(2), 20_000)];
+        assert_eq!(WeightRow::for_mode(mode, raw, (uid(0), 25_535)), Err(RowError::NotMaxUpscaled));
+        // The dead-man row is valid in both modes.
+        let burn = WeightRow::all_burn(mode, uid(0));
+        assert_eq!(
+            WeightRow::for_mode(mode, vec![], (uid(0), u16::MAX)).unwrap().burn(),
+            burn.burn()
+        );
+    }
 }
 
 #[test]
 fn rows_pools_rates_and_epochs_read_from_outside_are_validated() {
     assert!(
-        serde_json::from_str::<WeightRow>(r#"{"entries":[],"burn":[0,0],"shape":"SumsToFull"}"#)
-            .is_err()
+        serde_json::from_str::<WeightRow>(r#"{"entries":[],"burn":[0,0],"mode":"Null"}"#).is_err()
     );
     assert!(
         serde_json::from_str::<WeightRow>(
-            r#"{"entries":[[5,0],[5,9],[0,1]],"burn":[0,7],"shape":"SumsToFull"}"#
+            r#"{"entries":[[5,0],[5,9],[0,1]],"burn":[0,65535],"mode":"Null"}"#
         )
         .is_err()
     );
-    let row = WeightRow::new(vec![(uid(3), 5)], (uid(0), 65_530)).unwrap();
+    let row =
+        WeightRow::for_mode(ConsensusMode::Null, vec![(uid(3), 5)], (uid(0), 65_535)).unwrap();
     assert_eq!(
         serde_json::from_str::<WeightRow>(&serde_json::to_string(&row).unwrap()).unwrap(),
         row
