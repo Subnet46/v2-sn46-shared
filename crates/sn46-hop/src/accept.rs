@@ -370,6 +370,22 @@ impl AcceptorShards {
         Self { shards }
     }
 
+    /// From acceptors already made (each with its own replay cache, which may fail to build):
+    /// `None` for none or more than [`SHARDS_MAX`].
+    pub fn from_acceptors(acceptors: Vec<Acceptor>) -> Option<Self> {
+        if !(1..=SHARDS_MAX).contains(&acceptors.len()) {
+            return None;
+        }
+        let shards: Vec<_> = acceptors.into_iter().map(Mutex::new).collect();
+        debug_assert!((1..=SHARDS_MAX).contains(&shards.len()));
+        Some(Self { shards })
+    }
+
+    /// The revocation list every shard holds.
+    pub fn revocations(&self) -> Arc<RevocationList> {
+        self.shards.first().map_or_else(Arc::default, |first| lock(first).revoked.clone())
+    }
+
     fn shard(&self, request: &[u8; 16]) -> Option<&Mutex<Acceptor>> {
         let pick = u64::from_le_bytes([
             request[0], request[1], request[2], request[3], request[4], request[5], request[6],
