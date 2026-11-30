@@ -678,6 +678,8 @@ impl AlphaRao {
 /// (under null consensus every staked UID receives them). A hotkey appears at most once (T8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credited {
+    /// The epoch at whose end the chain paid: a summary's pay epoch, the one after the claim
+    /// epoch whose work it paid for (C4). Settling matches credits to a claim through it.
     epoch: EpochId,
     /// Sorted by hotkey, no hotkey twice.
     per_miner: Vec<(Hotkey, AlphaRao)>,
