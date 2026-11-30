@@ -242,6 +242,15 @@ events! {
         SnapshotApplied {
             version: u64, proxies: u32,
         } => Info, "control snapshot applied", Class::Ignore, 5;
+        /// A proxy was attested and took our chain and snapshot: its slots may take traffic.
+        ProxyAttached {
+            hotkey: Hotkey, tcb: &'static str,
+        } => Info, "proxy attached", Class::Ignore, 20;
+        /// A proxy could not be reached, attested or given our chain: its slots take no traffic
+        /// until it is attached again.
+        ProxyDetached {
+            endpoint_hash: u64, why: &'static str,
+        } => Warn, "proxy detached", routine(20), 20;
         /// This router's delegation ends soon and has not been renewed.
         DelegationExpiring {
             instance: RouterInstance, secs_left: u64,

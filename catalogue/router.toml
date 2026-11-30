@@ -297,6 +297,17 @@ field = "event=SnapshotApplied"
 class = "ignore"
 
 [[rule]]
+starts = "proxy attached"
+field = "event=ProxyAttached"
+class = "ignore"
+
+[[rule]]
+starts = "proxy detached"
+field = "event=ProxyDetached"
+class = "routine"
+floor = 20
+
+[[rule]]
 starts = "router delegation expires soon"
 field = "event=DelegationExpiring"
 class = "serious"
