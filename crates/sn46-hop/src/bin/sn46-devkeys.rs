@@ -1,4 +1,5 @@
-//! `sn46-devkeys <dir> [--house https://host:port] [--provider name]... [--version N]`
+//! `sn46-devkeys <dir> [--house https://host:port] [--provider name]... [--version N]
+//!  [--miner <hotkey ss58>:<uid>]`: with `--miner` the one proxy is listed as that miner's.
 //!
 //! Writes a throwaway trust setup for the local stack and the build steps before the control plane
 //! exists (P1 item 13): fresh random seeds for a test root, an issuer, a router and the control
@@ -30,6 +31,7 @@ struct Args {
     dir: PathBuf,
     house: String,
     providers: Vec<Provider>,
+    miner: Option<(sn46_types::ids::Hotkey, sn46_types::ids::Uid)>,
     version: u64,
 }
 
@@ -40,6 +42,7 @@ fn args() -> Result<Args, Failed> {
         dir: PathBuf::from(dir),
         house: "https://house.local:8443".to_owned(),
         providers: Vec::new(),
+        miner: None,
         version: 1,
     };
     while let Some(flag) = it.next() {
@@ -51,7 +54,13 @@ fn args() -> Result<Args, Failed> {
                     .push(Provider::parse(&value).ok_or(Failed::Usage("a known provider"))?);
             }
             "--version" => out.version = value.parse().map_err(|_| Failed::Usage("a number"))?,
-            _ => return Err(Failed::Usage("--house, --provider or --version")),
+            "--miner" => {
+                let (hotkey, uid) = value.split_once(':').ok_or(Failed::Usage("hotkey:uid"))?;
+                let hotkey = hotkey.parse().map_err(|_| Failed::Usage("an ss58 hotkey"))?;
+                let uid = uid.parse().map_err(|_| Failed::Usage("a uid"))?;
+                out.miner = Some((hotkey, sn46_types::ids::Uid::new(uid)));
+            }
+            _ => return Err(Failed::Usage("--house, --provider, --version or --miner")),
         }
     }
     if out.providers.is_empty() {
@@ -87,16 +96,19 @@ fn run() -> Result<(), Failed> {
     let now = UnixSecs::new(u32::try_from(now).unwrap_or(u32::MAX));
     let seeds = Seeds::random().map_err(Failed::Key)?;
     let kit = Kit::new(&seeds, now).map_err(Failed::Kit)?;
-    let snapshot = kit
-        .house_snapshot(&House {
-            version: args.version,
-            now,
-            endpoint: &args.house,
-            providers: &args.providers,
-            os: sample_os(0),
-            image: [0; 32],
-        })
-        .map_err(Failed::Kit)?;
+    let listing = House {
+        version: args.version,
+        now,
+        endpoint: &args.house,
+        providers: &args.providers,
+        os: sample_os(0),
+        image: [0; 32],
+    };
+    let snapshot = match args.miner {
+        Some((hotkey, uid)) => kit.miner_snapshot(&listing, hotkey, uid),
+        None => kit.house_snapshot(&listing),
+    }
+    .map_err(Failed::Kit)?;
     fs::create_dir_all(&args.dir).map_err(Failed::Io)?;
     fs::set_permissions(&args.dir, fs::Permissions::from_mode(0o700)).map_err(Failed::Io)?;
     let d = args.dir.as_path();

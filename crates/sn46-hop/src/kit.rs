@@ -102,7 +102,37 @@ impl Kit {
     /// `providers` with a 10 MB body limit and an output floor of 1, under one dev policy that
     /// accepts `os` and `image`, signed by the kit's control key.
     pub fn house_snapshot(&self, house: &House<'_>) -> Result<SignedSnapshot, KitError> {
-        let House { version, now, endpoint, providers, os, image } = *house;
+        let entry = ProxyEntry::House {
+            endpoint: Endpoint::new(house.endpoint)?,
+            policy: PolicyId::new(1),
+        };
+        self.snapshot_listing(house, entry)
+    }
+
+    /// As [`Kit::house_snapshot`], but the one proxy is a miner's: `hotkey` with `uid` (its
+    /// `SN46_HOTKEY` must be `hotkey`), so its settlements owe the miner (local money checks).
+    pub fn miner_snapshot(
+        &self,
+        house: &House<'_>,
+        hotkey: sn46_types::ids::Hotkey,
+        uid: sn46_types::ids::Uid,
+    ) -> Result<SignedSnapshot, KitError> {
+        let entry = ProxyEntry::Miner {
+            hotkey,
+            uid,
+            coldkey: sn46_types::ids::Coldkey::from_public_key([0x5c; 32]),
+            endpoint: Endpoint::new(house.endpoint)?,
+            policy: PolicyId::new(1),
+        };
+        self.snapshot_listing(house, entry)
+    }
+
+    fn snapshot_listing(
+        &self,
+        house: &House<'_>,
+        entry: ProxyEntry,
+    ) -> Result<SignedSnapshot, KitError> {
+        let House { version, now, endpoint: _, providers, os, image } = *house;
         let card = RateCard::new(
             RateVersion::new(1),
             Model::DeepSeekV41Flash,
@@ -115,10 +145,7 @@ impl Kit {
         let parts = SnapshotParts {
             version,
             issued_at: now,
-            proxies: vec![ProxyEntry::House {
-                endpoint: Endpoint::new(endpoint)?,
-                policy: PolicyId::new(1),
-            }],
+            proxies: vec![entry],
             policies: vec![Policy {
                 id: PolicyId::new(1),
                 dev: true,
