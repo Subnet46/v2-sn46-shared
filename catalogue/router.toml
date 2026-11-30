@@ -229,6 +229,18 @@ class = "routine"
 floor = 5
 
 [[rule]]
+starts = "stream longer than the longest allowed"
+field = "event=StreamTooLong"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "unreadable event dropped"
+field = "event=UnreadableDropped"
+class = "routine"
+floor = 20
+
+[[rule]]
 starts = "request id settled twice"
 field = "event=SettledTwice"
 class = "serious"
