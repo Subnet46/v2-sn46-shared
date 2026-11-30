@@ -475,3 +475,24 @@ fn a_full_queue_drops_and_counts_instead_of_blocking() {
     assert!(log.take_dropped() >= 190);
     assert_eq!(log.take_dropped(), 0);
 }
+
+#[test]
+fn trace_attempts_are_kept_in_the_order_they_started() {
+    // A hedge's race can end the later attempt first (ADR 0014): the line still lists a1 first.
+    let mark = |started_micros, hedge| AttemptMark {
+        slot: slot(),
+        provider: Provider::DeepInfra,
+        started_micros,
+        headers_micros: None,
+        ended_micros: 9_000_000,
+        failure: None,
+        reused_connection: false,
+        hedge,
+        proxy: None,
+    };
+    let mut t = Trace::default();
+    t.attempt(mark(5_000_000, true));
+    t.attempt(mark(1_000, false));
+    let starts: Vec<u32> = t.attempts().map(|a| a.started_micros).collect();
+    assert_eq!(starts, [1_000, 5_000_000]);
+}
