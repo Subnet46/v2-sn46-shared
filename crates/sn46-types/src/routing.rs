@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{Model, Provider, SlotId, UnixMillis};
+use crate::ids::{Model, Payee, Provider, SlotId, UnixMillis};
 use crate::request::AffinityKey;
 
 /// Why a slot is or is not taking traffic.
@@ -59,6 +59,12 @@ pub struct SlotView {
     pub capacity: u32,
     /// The speed factor the control plane published for this miner and provider (R2; T3).
     pub speed: SpeedStep,
+    /// Who is paid if it serves: a miner's UID, or the house (our own keys, P3 Q1). Promo money
+    /// goes only to the house; cash falls back to it.
+    pub payee: Payee,
+    /// The largest request body its provider accepts (the whitelist row, O13): a larger body
+    /// skips it before any attempt.
+    pub body_limit_bytes: u32,
 }
 
 /// A speed factor in the coarse steps the control plane publishes (R2, P0 §7).
