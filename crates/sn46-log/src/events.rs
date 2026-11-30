@@ -192,6 +192,15 @@ events! {
         AnswerTooLong {
             rid: RequestId, slot: SlotId, provider: Provider, bytes: u64,
         } => Warn, "stream longer than any answer", routine(5), 5;
+        /// A stream ran past the longest a stream may (O11: 15 minutes): cut as the miner's.
+        StreamTooLong {
+            rid: RequestId, slot: SlotId, provider: Provider, secs: u32,
+        } => Warn, "stream longer than the longest allowed", routine(5), 5;
+        /// After output began, an event that could not be read and carried no text was dropped
+        /// and counted against the slot (C1).
+        UnreadableDropped {
+            rid: RequestId, slot: SlotId, provider: Provider,
+        } => Warn, "unreadable event dropped", routine(20), 20;
         /// The ledger had already settled this request id.
         SettledTwice {
             rid: RequestId,
