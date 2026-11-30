@@ -568,3 +568,13 @@ fn the_object_and_finish_reason_values_are_offered_to_the_editor() {
     let reasons: Vec<&str> = editor.reasons.iter().map(|r| &data[r.clone()]).collect();
     assert_eq!(reasons, [r#""eos""#], "a null reason is not offered");
 }
+
+#[test]
+fn a_second_details_object_is_offered_to_the_editor_too() {
+    use sn46_hop::classify::{Scope, read};
+    let data = r#"{"usage":{"prompt_tokens":1,"completion_tokens":1,"prompt_tokens_details":{"x":1},"prompt_tokens_details":{"x":2}}}"#;
+    let mut editor = Recorder { strip: vec![(Scope::UsageDetails, "x")], ..Recorder::default() };
+    let (verdict, _) = read(data.as_bytes(), &mut editor);
+    assert_eq!(verdict.usage, UsageSeen::Object(Err(UsageError::Duplicate)));
+    assert_eq!(editor.cuts.len(), 2, "both details objects: {:?}", editor.cuts);
+}
