@@ -142,12 +142,18 @@ pub struct AdmissionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionLimits(AdmissionSpec);
 
+/// Most attempts per request (R13): the trace keeps four, and more only keep a customer waiting.
+pub const ATTEMPTS_MAX: u8 = 4;
+
 /// Why configured limits cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LimitsError {
     /// Zero attempts: no request could ever be served.
     #[error("zero attempts")]
     NoAttempts,
+    /// More than [`ATTEMPTS_MAX`] attempts (R13).
+    #[error("more than {ATTEMPTS_MAX} attempts")]
+    TooManyAttempts,
     /// A zero cap, timeout or interval refuses or cuts every request.
     #[error("an admission limit of zero")]
     Zero,
@@ -166,6 +172,9 @@ impl AdmissionLimits {
     pub fn new(spec: AdmissionSpec) -> Result<Self, LimitsError> {
         if spec.max_attempts == 0 {
             return Err(LimitsError::NoAttempts);
+        }
+        if spec.max_attempts > ATTEMPTS_MAX {
+            return Err(LimitsError::TooManyAttempts);
         }
         let all = [
             spec.global_in_flight,
@@ -234,7 +243,7 @@ impl AdmissionLimits {
 
     pub fn debug_check(&self) {
         let s = &self.0;
-        debug_assert!(s.max_attempts >= 1);
+        debug_assert!((1..=ATTEMPTS_MAX).contains(&s.max_attempts));
         debug_assert!(s.first_token_timeout_ms >= 1 && s.stream_idle_timeout_ms >= 1);
         debug_assert!(s.pending_bytes_max >= 1 && s.json_bytes_max >= 1);
         debug_assert!(s.answer_bytes_max >= u64::from(s.pending_bytes_max));
