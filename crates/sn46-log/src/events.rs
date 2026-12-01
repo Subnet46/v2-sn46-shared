@@ -414,6 +414,9 @@ events! {
             5;
         /// The chain node did not answer.
         ChainUnavailable { detail: Detail } => Warn, "chain unavailable", routine(20), 1;
+        /// At start: how strictly the chain client checks the node's metadata. `strict` in
+        /// release; `localnet` only on a test chain whose build changes defaults.
+        ChainChecks { mode: &'static str } => Info, "chain checks mode", Class::Ignore, 1;
         /// The burn row went back on chain after a failure (ADR 0009).
         BurnRowRestored {
             epoch: EpochId, why: &'static str,

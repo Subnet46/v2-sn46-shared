@@ -85,6 +85,11 @@ class = "routine"
 floor = 20
 
 [[rule]]
+starts = "chain checks mode"
+field = "event=ChainChecks"
+class = "ignore"
+
+[[rule]]
 starts = "burn row restored"
 field = "event=BurnRowRestored"
 class = "serious"
