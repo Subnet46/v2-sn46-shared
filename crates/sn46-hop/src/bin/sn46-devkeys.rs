@@ -1,5 +1,7 @@
 //! `sn46-devkeys <dir> [--house https://host:port] [--provider name]... [--version N]
-//!  [--miner <hotkey ss58>:<uid>]`: with `--miner` the one proxy is listed as that miner's.
+//!  [--miner <hotkey ss58>:<uid>] [--routers N]`: with `--miner` the one proxy is listed as that
+//!  miner's; with `--routers N` (2 to 8) routers 2..N get their own trust directory `router-<i>/`
+//!  (instance i, its own seed and delegation, the same root, issuer and revocations).
 //!
 //! Writes a throwaway trust setup for the local stack and the build steps before the control plane
 //! exists (P1 item 13): fresh random seeds for a test root, an issuer, a router and the control
@@ -33,7 +35,11 @@ struct Args {
     providers: Vec<Provider>,
     miner: Option<(sn46_types::ids::Hotkey, sn46_types::ids::Uid)>,
     version: u64,
+    routers: u16,
 }
+
+/// Most routers one dev kit sets up.
+const ROUTERS_MAX: u16 = 8;
 
 fn args() -> Result<Args, Failed> {
     let mut it = std::env::args().skip(1);
@@ -44,6 +50,7 @@ fn args() -> Result<Args, Failed> {
         providers: Vec::new(),
         miner: None,
         version: 1,
+        routers: 1,
     };
     while let Some(flag) = it.next() {
         let value = it.next().ok_or(Failed::Usage("a value after every flag"))?;
@@ -60,7 +67,13 @@ fn args() -> Result<Args, Failed> {
                 let uid = uid.parse().map_err(|_| Failed::Usage("a uid"))?;
                 out.miner = Some((hotkey, sn46_types::ids::Uid::new(uid)));
             }
-            _ => return Err(Failed::Usage("--house, --provider, --version or --miner")),
+            "--routers" => {
+                out.routers = value.parse().map_err(|_| Failed::Usage("a number"))?;
+                if !(1..=ROUTERS_MAX).contains(&out.routers) {
+                    return Err(Failed::Usage("--routers 1 to 8"));
+                }
+            }
+            _ => return Err(Failed::Usage("--house, --provider, --version, --miner or --routers")),
         }
     }
     if out.providers.is_empty() {
@@ -129,6 +142,9 @@ fn run() -> Result<(), Failed> {
     let mut revocations = kit.revocations.list.to_bytes();
     revocations.extend_from_slice(&kit.revocations.signature);
     write_new(d, "revocations.bin", &revocations)?;
+    for instance in 2..=args.routers {
+        write_router(d, &kit, instance, &revocations, now)?;
+    }
     let wire = snapshot.to_bytes();
     debug_assert_eq!(sn46_hop::signed::SignedSnapshot::from_bytes(&wire).as_ref(), Ok(&snapshot));
     write_new(d, "snapshot.bin", &wire)?;
@@ -140,6 +156,32 @@ fn run() -> Result<(), Failed> {
         String::from_utf8_lossy(&hex(&kit.root_public())).trim()
     )
     .map_err(Failed::Io)
+}
+
+/// Router `instance`'s own trust directory beside the kit's.
+fn write_router(
+    d: &Path,
+    kit: &Kit,
+    instance: u16,
+    revocations: &[u8],
+    now: UnixSecs,
+) -> Result<(), Failed> {
+    let seed = Seeds::random().map_err(Failed::Key)?.router;
+    let link = kit
+        .another_router(sn46_types::ids::RouterInstance::new(instance), &seed, now)
+        .map_err(Failed::Kit)?;
+    let dir = d.join(format!("router-{instance}"));
+    fs::create_dir(&dir).map_err(Failed::Io)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(Failed::Io)?;
+    write_new(&dir, "router.seed", &seed)?;
+    let mut bytes = link.delegation.to_bytes().to_vec();
+    bytes.extend_from_slice(&link.signature);
+    write_new(&dir, "router.delegation", &bytes)?;
+    write_new(&dir, "root.pub", &hex(&kit.root_public()))?;
+    let mut issuer = kit.issuer.delegation.to_bytes().to_vec();
+    issuer.extend_from_slice(&kit.issuer.signature);
+    write_new(&dir, "issuer.delegation", &issuer)?;
+    write_new(&dir, "revocations.bin", revocations)
 }
 
 fn main() -> ExitCode {

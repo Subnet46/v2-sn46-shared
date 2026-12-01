@@ -98,6 +98,19 @@ impl Kit {
         self.root.public_key()
     }
 
+    /// Another router under the kit's issuer, for a local stack with several routers: each needs
+    /// an instance number of its own (leases, spools and settlements are kept per instance).
+    pub fn another_router(
+        &self,
+        instance: RouterInstance,
+        seed: &[u8; 32],
+        now: UnixSecs,
+    ) -> Result<SignedDelegation, KitError> {
+        debug_assert!(instance != KIT_ROUTER, "the kit's own router is instance 1");
+        let key = SigningKey::from_seed(seed)?;
+        delegate(&self.issuer_key, DelegationKind::Router, instance, &key, now)
+    }
+
     /// A snapshot of `version` listing only the `house` proxy at `endpoint`, whitelisting
     /// `providers` with a 10 MB body limit and an output floor of 1, under one dev policy that
     /// accepts `os` and `image`, signed by the kit's control key.
