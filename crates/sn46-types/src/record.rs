@@ -269,9 +269,10 @@ impl SettlementFields {
         if self.served.charges_customer() && self.owed.units().get() > priced {
             return Err(RecordError::Money);
         }
-        // A rebuilt record and a lost hedge are on us: the customer is never charged for them
-        // (C8, ADR 0014).
-        if (self.recovered || self.hedge == HedgeRole::Loser) && priced != 0 {
+        // A lost hedge is on us: the customer is never charged for it (ADR 0014). A recovered
+        // attempt is charged like any other (the answer reached the customer before its router
+        // died; edge-ops issue 06); one that broke on our side carries no charge by its `served`.
+        if self.hedge == HedgeRole::Loser && priced != 0 {
             return Err(RecordError::Money);
         }
         match (self.payee, self.slot) {
@@ -749,9 +750,11 @@ mod tests {
     }
 
     #[test]
-    fn a_recovered_record_or_a_lost_hedge_never_charges_the_customer() {
+    fn a_recovered_record_may_charge_and_a_lost_hedge_never_does() {
         let charged = fields(Payee::Uid(Uid::new(12)));
-        for (recovered, hedge) in [(true, HedgeRole::None), (false, HedgeRole::Loser)] {
+        let recovered = SettlementRecord::new(SettlementFields { recovered: true, ..charged });
+        assert!(recovered.is_ok(), "a whole answer recovered after a crash is charged");
+        for (recovered, hedge) in [(false, HedgeRole::Loser), (true, HedgeRole::Loser)] {
             let bad = SettlementFields { recovered, hedge, ..charged };
             assert_eq!(
                 SettlementRecord::new(bad),
