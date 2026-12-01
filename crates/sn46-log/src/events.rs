@@ -530,6 +530,28 @@ events! {
     }
 }
 
+events! {
+    /// The validator's updater and the miner's autoupdate (ADR 0024).
+    pub enum UpdateEvent in "sn46_updater" {
+        /// A newer signed release was installed and its health check passed.
+        UpdateInstalled {
+            component: &'static str, from: u32, to: u32,
+        } => Info, "update installed", Class::Ignore, 1;
+        /// The new release failed its health checks, or was revoked: back to the previous one.
+        UpdateRolledBack {
+            component: &'static str, from: u32, to: u32, why: &'static str,
+        } => Warn, "update rolled back", serious(Severity::Warning, "update_rolled_back"), 1;
+        /// A release was not taken: bad signature or digest, a dev record, a failed download.
+        UpdateRefused {
+            component: &'static str, version: u32, why: &'static str,
+        } => Warn, "update refused", serious(Severity::Warning, "update_refused"), 5;
+        /// A newer release waits for a safe moment (the signer is closing or submitting).
+        UpdateDeferred {
+            component: &'static str, to: u32, why: &'static str,
+        } => Info, "update deferred", Class::Ignore, 60;
+    }
+}
+
 /// Every event of every service, by the watcher module that reads it.
 pub const ALL: &[(&str, &[EventSpec])] = &[
     ("router", RouterEvent::SPECS),
@@ -538,7 +560,9 @@ pub const ALL: &[(&str, &[EventSpec])] = &[
     ("proxy", ProxyEvent::SPECS),
     ("audit", AuditEvent::SPECS),
     ("ledger", LedgerEvent::SPECS),
+    ("updater", UpdateEvent::SPECS),
 ];
 
 /// The watcher modules, one catalogue file each.
-pub const MODULES: &[&str] = &["router", "control", "signer", "proxy", "audit", "ledger"];
+pub const MODULES: &[&str] =
+    &["router", "control", "signer", "proxy", "audit", "ledger", "updater"];
