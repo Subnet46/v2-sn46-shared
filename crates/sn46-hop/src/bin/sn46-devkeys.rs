@@ -1,7 +1,8 @@
 //! `sn46-devkeys <dir> [--house https://host:port] [--provider name]... [--version N]
-//!  [--miner <hotkey ss58>:<uid>] [--routers N]`: with `--miner` the one proxy is listed as that
-//!  miner's; with `--routers N` (2 to 8) routers 2..N get their own trust directory `router-<i>/`
-//!  (instance i, its own seed and delegation, the same root, issuer and revocations).
+//!  [--miner <hotkey ss58>:<uid>[@<endpoint>]]... [--routers N]`: with one `--miner` the one proxy
+//!  is listed as that miner's, with several each miner's proxy at its own endpoint; with `--routers
+//! N` (2 to 8) routers 2..N get their own trust directory `router-<i>/`  (instance i, its own seed
+//! and delegation, the same root, issuer and revocations).
 //!
 //! Writes a throwaway trust setup for the local stack and the build steps before the control plane
 //! exists (P1 item 13): fresh random seeds for a test root, an issuer, a router and the control
@@ -33,7 +34,7 @@ struct Args {
     dir: PathBuf,
     house: String,
     providers: Vec<Provider>,
-    miner: Option<(sn46_types::ids::Hotkey, sn46_types::ids::Uid)>,
+    miners: Vec<(sn46_types::ids::Hotkey, sn46_types::ids::Uid, Option<String>)>,
     version: u64,
     routers: u16,
 }
@@ -48,7 +49,7 @@ fn args() -> Result<Args, Failed> {
         dir: PathBuf::from(dir),
         house: "https://house.local:8443".to_owned(),
         providers: Vec::new(),
-        miner: None,
+        miners: Vec::new(),
         version: 1,
         routers: 1,
     };
@@ -62,10 +63,17 @@ fn args() -> Result<Args, Failed> {
             }
             "--version" => out.version = value.parse().map_err(|_| Failed::Usage("a number"))?,
             "--miner" => {
-                let (hotkey, uid) = value.split_once(':').ok_or(Failed::Usage("hotkey:uid"))?;
+                let (who, endpoint) = match value.split_once('@') {
+                    Some((who, at)) => (who, Some(at.to_owned())),
+                    None => (value.as_str(), None),
+                };
+                let (hotkey, uid) = who.split_once(':').ok_or(Failed::Usage("hotkey:uid"))?;
                 let hotkey = hotkey.parse().map_err(|_| Failed::Usage("an ss58 hotkey"))?;
                 let uid = uid.parse().map_err(|_| Failed::Usage("a uid"))?;
-                out.miner = Some((hotkey, sn46_types::ids::Uid::new(uid)));
+                if out.miners.len() >= usize::from(ROUTERS_MAX) {
+                    return Err(Failed::Usage("at most 8 --miner"));
+                }
+                out.miners.push((hotkey, sn46_types::ids::Uid::new(uid), endpoint));
             }
             "--routers" => {
                 out.routers = value.parse().map_err(|_| Failed::Usage("a number"))?;
@@ -117,9 +125,16 @@ fn run() -> Result<(), Failed> {
         os: sample_os(0),
         image: [0; 32],
     };
-    let snapshot = match args.miner {
-        Some((hotkey, uid)) => kit.miner_snapshot(&listing, hotkey, uid),
-        None => kit.house_snapshot(&listing),
+    let snapshot = match args.miners.as_slice() {
+        [] => kit.house_snapshot(&listing),
+        [(hotkey, uid, None)] => kit.miner_snapshot(&listing, *hotkey, *uid),
+        many => {
+            let list: Vec<_> = many
+                .iter()
+                .map(|(hotkey, uid, at)| (*hotkey, *uid, at.as_deref().unwrap_or(&args.house)))
+                .collect();
+            kit.miners_snapshot(&listing, &list)
+        }
     }
     .map_err(Failed::Kit)?;
     fs::create_dir_all(&args.dir).map_err(Failed::Io)?;

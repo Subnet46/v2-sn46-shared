@@ -140,10 +140,39 @@ impl Kit {
         self.snapshot_listing(house, entry)
     }
 
+    /// A snapshot listing several miners' proxies, each at its own endpoint (a local stack with
+    /// more than one proxy); otherwise as [`Kit::miner_snapshot`].
+    pub fn miners_snapshot(
+        &self,
+        house: &House<'_>,
+        miners: &[(sn46_types::ids::Hotkey, sn46_types::ids::Uid, &str)],
+    ) -> Result<SignedSnapshot, KitError> {
+        debug_assert!(!miners.is_empty());
+        let mut entries = Vec::with_capacity(miners.len());
+        for &(hotkey, uid, endpoint) in miners {
+            entries.push(ProxyEntry::Miner {
+                hotkey,
+                uid,
+                coldkey: sn46_types::ids::Coldkey::from_public_key([0x5c; 32]),
+                endpoint: Endpoint::new(endpoint)?,
+                policy: PolicyId::new(1),
+            });
+        }
+        self.snapshot_entries(house, entries)
+    }
+
     fn snapshot_listing(
         &self,
         house: &House<'_>,
         entry: ProxyEntry,
+    ) -> Result<SignedSnapshot, KitError> {
+        self.snapshot_entries(house, vec![entry])
+    }
+
+    fn snapshot_entries(
+        &self,
+        house: &House<'_>,
+        entries: Vec<ProxyEntry>,
     ) -> Result<SignedSnapshot, KitError> {
         let House { version, now, endpoint: _, providers, os, image } = *house;
         let card = RateCard::new(
@@ -158,7 +187,7 @@ impl Kit {
         let parts = SnapshotParts {
             version,
             issued_at: now,
-            proxies: vec![entry],
+            proxies: entries,
             policies: vec![Policy {
                 id: PolicyId::new(1),
                 dev: true,
