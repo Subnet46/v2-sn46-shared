@@ -123,3 +123,10 @@ name = "hop_accept"
 path = "fuzz_targets/hop_accept.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "release"
+path = "fuzz_targets/release.rs"
+test = false
+doc = false
+bench = false

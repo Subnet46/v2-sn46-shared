@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::attest::OsMeasurements;
 use crate::ids::{Coldkey, Hotkey, Model, Provider, Uid, UnixSecs};
+use crate::release::{RELEASES_MAX, SignedRelease};
 use crate::request::ServingMode;
 use crate::trust::SignedRevocations;
 use crate::units::{MinerSide, Rate, RateCard};
@@ -47,6 +48,8 @@ pub enum SnapshotError {
     Hex,
     #[error("the revocation list does not decode")]
     Revocations,
+    #[error("a release record does not decode")]
+    Release,
     #[error("the bytes are not the canonical spelling of the snapshot")]
     NotCanonical,
 }
@@ -242,6 +245,10 @@ pub struct Snapshot {
     rates: Vec<RateEntry>,
     speed: Vec<SpeedFactor>,
     revocations: SignedRevocations,
+    /// Root-signed release records for the updaters (ADR 0024), sorted by
+    /// [`crate::release::ReleaseRecord::sort_key`]. Absent from the bytes when empty, so
+    /// snapshots without releases keep their spelling.
+    releases: Vec<SignedRelease>,
 }
 
 /// The parts of a snapshot, in any order: [`Snapshot::new`] sorts and checks them.
@@ -279,6 +286,7 @@ impl Snapshot {
             rates: p.rates,
             speed: p.speed,
             revocations: p.revocations,
+            releases: Vec::new(),
         };
         snapshot.check()?;
         debug_assert_eq!(snapshot.check_order(), Ok(()), "sorted by construction");
@@ -311,6 +319,22 @@ impl Snapshot {
     }
     pub const fn revocations(&self) -> &SignedRevocations {
         &self.revocations
+    }
+    pub fn releases(&self) -> &[SignedRelease] {
+        &self.releases
+    }
+
+    /// The same snapshot carrying these release records, sorted and checked. Signatures are
+    /// the updaters' to check against the root; the snapshot only carries the records.
+    pub fn with_releases(
+        mut self,
+        mut releases: Vec<SignedRelease>,
+    ) -> Result<Self, SnapshotError> {
+        releases.sort_by_key(|r| r.record.sort_key());
+        self.releases = releases;
+        self.check()?;
+        debug_assert!(strictly_sorted(&self.releases, |r| r.record.sort_key()));
+        Ok(self)
     }
     pub fn policy(&self, id: PolicyId) -> Option<&Policy> {
         debug_assert!(strictly_sorted(&self.policies, |p| p.id), "search needs order");
@@ -353,6 +377,7 @@ impl Snapshot {
             (self.excluded.len(), EXCLUDED_MAX),
             (self.rates.len(), RATE_CARDS_MAX),
             (self.speed.len(), SPEED_MAX),
+            (self.releases.len(), RELEASES_MAX),
         ];
         if limits.iter().any(|(len, max)| len > max) {
             return Err(SnapshotError::TooMany);
@@ -388,7 +413,8 @@ impl Snapshot {
             && strictly_sorted(&self.excluded, exclusion_key)
             && strictly_sorted(&self.rates, |r| (r.card.model().code(), r.card.version()))
             && self.rates.iter().all(|r| strictly_sorted(&r.provider_costs, |(p, _)| p.code()))
-            && strictly_sorted(&self.speed, |s| (*s.hotkey.public_key(), s.provider.code()));
+            && strictly_sorted(&self.speed, |s| (*s.hotkey.public_key(), s.provider.code()))
+            && strictly_sorted(&self.releases, |r| r.record.sort_key());
         debug_assert!(!sorted || self.proxies.len() <= PROXIES_MAX, "limits are checked first");
         if sorted { Ok(()) } else { Err(SnapshotError::Order) }
     }
@@ -445,6 +471,7 @@ mod wire {
     use crate::attest::{Measurement, OsMeasurements};
     use crate::hex::{hex, unhex, unhex_vec};
     use crate::ids::{Coldkey, Hotkey, Provider, Uid, UnixSecs};
+    use crate::release::{ReleaseRecord, SignedRelease};
     use crate::trust::{RevocationList, SignedRevocations};
     use crate::units::{MinerSide, Rate, RateCard};
 
@@ -460,6 +487,16 @@ mod wire {
         rates: Vec<Rates>,
         speed: Vec<Speed>,
         revocations: Revocations,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        releases: Vec<Release>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Release {
+        /// [`ReleaseRecord::to_bytes`] as lowercase hex.
+        record: String,
+        signature: String,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -559,6 +596,14 @@ mod wire {
                     list: hex(&s.revocations.list.to_bytes()),
                     signature: hex(&s.revocations.signature),
                 },
+                releases: s
+                    .releases
+                    .iter()
+                    .map(|r| Release {
+                        record: hex(&r.record.to_bytes()),
+                        signature: hex(&r.signature),
+                    })
+                    .collect(),
             }
         }
     }
@@ -653,6 +698,17 @@ mod wire {
                     list,
                     signature: unhex(&self.revocations.signature).ok_or(SnapshotError::Hex)?,
                 },
+                releases: self
+                    .releases
+                    .into_iter()
+                    .map(|r| {
+                        let bytes = unhex_vec(&r.record).ok_or(SnapshotError::Hex)?;
+                        let record = ReleaseRecord::from_bytes(&bytes)
+                            .map_err(|_| SnapshotError::Release)?;
+                        let signature = unhex(&r.signature).ok_or(SnapshotError::Hex)?;
+                        Ok(SignedRelease { record, signature })
+                    })
+                    .collect::<Result<_, SnapshotError>>()?,
             })
         }
     }
@@ -765,6 +821,38 @@ mod tests {
         assert_eq!(
             s.policy(PolicyId::new(1)).map(|p| p.images.clone()),
             Some(vec![[4; 32], [5; 32]])
+        );
+    }
+
+    #[test]
+    fn release_records_ride_in_the_snapshot_and_change_nothing_when_absent() {
+        use crate::release::{Component, ReleaseKind, ReleaseParts, ReleaseRecord, SignedRelease};
+        let plain = Snapshot::new(parts()).unwrap();
+        assert!(!String::from_utf8(plain.to_bytes()).unwrap().contains("releases"));
+        let record = |version| {
+            let r = ReleaseRecord::new(ReleaseParts {
+                kind: ReleaseKind::Release,
+                component: Component::Proxy,
+                dev: false,
+                version,
+                git_rev: [1; 20],
+                not_before: UnixSecs::new(0),
+                artifact: [2; 32],
+                compose: [3; 32],
+                url: String::new(),
+            })
+            .unwrap();
+            SignedRelease { record: r, signature: [9; 64] }
+        };
+        let with = plain.clone().with_releases(vec![record(2), record(1)]).unwrap();
+        let bytes = with.to_bytes();
+        let back = Snapshot::parse(&bytes).unwrap();
+        assert_eq!(back.releases().iter().map(|r| r.record.version()).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(back, with);
+        assert_eq!(
+            plain.with_releases(vec![record(1), record(1)]),
+            Err(SnapshotError::Order),
+            "one record per (component, build, version, kind)"
         );
     }
 
