@@ -242,6 +242,15 @@ events! {
         SnapshotApplied {
             version: u64, proxies: u32,
         } => Info, "control snapshot applied", Class::Ignore, 5;
+        /// A proxy was attested and took our chain and snapshot: its slots may take traffic.
+        ProxyAttached {
+            hotkey: Hotkey, tcb: &'static str,
+        } => Info, "proxy attached", Class::Ignore, 20;
+        /// A proxy could not be reached, attested or given our chain: its slots take no traffic
+        /// until it is attached again.
+        ProxyDetached {
+            endpoint_hash: u64, why: &'static str,
+        } => Warn, "proxy detached", routine(20), 20;
         /// This router's delegation ends soon and has not been renewed.
         DelegationExpiring {
             instance: RouterInstance, secs_left: u64,
@@ -405,6 +414,9 @@ events! {
             5;
         /// The chain node did not answer.
         ChainUnavailable { detail: Detail } => Warn, "chain unavailable", routine(20), 1;
+        /// At start: how strictly the chain client checks the node's metadata. `strict` in
+        /// release; `localnet` only on a test chain whose build changes defaults.
+        ChainChecks { mode: &'static str } => Info, "chain checks mode", Class::Ignore, 1;
         /// The burn row went back on chain after a failure (ADR 0009).
         BurnRowRestored {
             epoch: EpochId, why: &'static str,
@@ -518,6 +530,28 @@ events! {
     }
 }
 
+events! {
+    /// The validator's updater and the miner's autoupdate (ADR 0024).
+    pub enum UpdateEvent in "sn46_updater" {
+        /// A newer signed release was installed and its health check passed.
+        UpdateInstalled {
+            component: &'static str, from: u32, to: u32,
+        } => Info, "update installed", Class::Ignore, 1;
+        /// The new release failed its health checks, or was revoked: back to the previous one.
+        UpdateRolledBack {
+            component: &'static str, from: u32, to: u32, why: &'static str,
+        } => Warn, "update rolled back", serious(Severity::Warning, "update_rolled_back"), 1;
+        /// A release was not taken: bad signature or digest, a dev record, a failed download.
+        UpdateRefused {
+            component: &'static str, version: u32, why: &'static str,
+        } => Warn, "update refused", serious(Severity::Warning, "update_refused"), 5;
+        /// A newer release waits for a safe moment (the signer is closing or submitting).
+        UpdateDeferred {
+            component: &'static str, to: u32, why: &'static str,
+        } => Info, "update deferred", Class::Ignore, 60;
+    }
+}
+
 /// Every event of every service, by the watcher module that reads it.
 pub const ALL: &[(&str, &[EventSpec])] = &[
     ("router", RouterEvent::SPECS),
@@ -526,7 +560,9 @@ pub const ALL: &[(&str, &[EventSpec])] = &[
     ("proxy", ProxyEvent::SPECS),
     ("audit", AuditEvent::SPECS),
     ("ledger", LedgerEvent::SPECS),
+    ("updater", UpdateEvent::SPECS),
 ];
 
 /// The watcher modules, one catalogue file each.
-pub const MODULES: &[&str] = &["router", "control", "signer", "proxy", "audit", "ledger"];
+pub const MODULES: &[&str] =
+    &["router", "control", "signer", "proxy", "audit", "ledger", "updater"];

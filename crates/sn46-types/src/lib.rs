@@ -57,6 +57,7 @@ pub mod money;
 pub mod outcome;
 pub mod record;
 pub mod registry;
+pub mod release;
 pub mod request;
 pub mod routing;
 pub mod snapshot;

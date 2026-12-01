@@ -123,6 +123,11 @@ impl Acceptor {
         self.payee = Some(payee);
     }
 
+    /// No payee: every envelope is refused until a snapshot names one again (fail closed).
+    pub fn clear_payee(&mut self) {
+        self.payee = None;
+    }
+
     pub fn revocations(&self) -> &RevocationList {
         &self.revoked
     }
@@ -370,6 +375,22 @@ impl AcceptorShards {
         Self { shards }
     }
 
+    /// From acceptors already made (each with its own replay cache, which may fail to build):
+    /// `None` for none or more than [`SHARDS_MAX`].
+    pub fn from_acceptors(acceptors: Vec<Acceptor>) -> Option<Self> {
+        if !(1..=SHARDS_MAX).contains(&acceptors.len()) {
+            return None;
+        }
+        let shards: Vec<_> = acceptors.into_iter().map(Mutex::new).collect();
+        debug_assert!((1..=SHARDS_MAX).contains(&shards.len()));
+        Some(Self { shards })
+    }
+
+    /// The revocation list every shard holds.
+    pub fn revocations(&self) -> Arc<RevocationList> {
+        self.shards.first().map_or_else(Arc::default, |first| lock(first).revoked.clone())
+    }
+
     fn shard(&self, request: &[u8; 16]) -> Option<&Mutex<Acceptor>> {
         let pick = u64::from_le_bytes([
             request[0], request[1], request[2], request[3], request[4], request[5], request[6],
@@ -400,6 +421,13 @@ impl AcceptorShards {
         }
     }
 
+    /// Clears the payee on every shard: a snapshot that no longer names this proxy stops it.
+    pub fn clear_payee(&self) {
+        for shard in &self.shards {
+            lock(shard).clear_payee();
+        }
+    }
+
     /// Offers a revocation list: judged and verified once, against the list every shard holds,
     /// then the same list is shared by all of them. Returns whether it was taken.
     pub fn offer_revocations(
@@ -421,6 +449,24 @@ impl AcceptorShards {
         }
         debug_assert_eq!(head.revoked.version(), list.version());
         true
+    }
+
+    /// [`Acceptor::authorize_query`] under the first shard: every shard holds the same root,
+    /// identity and revocation list, and a query uses no replay memory.
+    pub fn authorize_query(
+        &self,
+        query: &[u8; crate::format::QUERY_LEN],
+        signature: &[u8; 64],
+        presented: (&SignedDelegation, &SignedDelegation),
+        now: UnixSecs,
+    ) -> Result<crate::format::CompletionsQuery, Refusal> {
+        let Some(first) = self.shards.first() else { return Err(Refusal::Malformed) };
+        lock(first).authorize_query(query, signature, presented, now)
+    }
+
+    /// The version of the revocation list every shard holds.
+    pub fn revocation_version(&self) -> u64 {
+        self.shards.first().map_or(0, |first| lock(first).revocations().version())
     }
 
     /// Live replay entries over all shards.

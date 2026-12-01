@@ -98,11 +98,83 @@ impl Kit {
         self.root.public_key()
     }
 
+    /// Another router under the kit's issuer, for a local stack with several routers: each needs
+    /// an instance number of its own (leases, spools and settlements are kept per instance).
+    pub fn another_router(
+        &self,
+        instance: RouterInstance,
+        seed: &[u8; 32],
+        now: UnixSecs,
+    ) -> Result<SignedDelegation, KitError> {
+        debug_assert!(instance != KIT_ROUTER, "the kit's own router is instance 1");
+        let key = SigningKey::from_seed(seed)?;
+        delegate(&self.issuer_key, DelegationKind::Router, instance, &key, now)
+    }
+
     /// A snapshot of `version` listing only the `house` proxy at `endpoint`, whitelisting
     /// `providers` with a 10 MB body limit and an output floor of 1, under one dev policy that
     /// accepts `os` and `image`, signed by the kit's control key.
     pub fn house_snapshot(&self, house: &House<'_>) -> Result<SignedSnapshot, KitError> {
-        let House { version, now, endpoint, providers, os, image } = *house;
+        let entry = ProxyEntry::House {
+            endpoint: Endpoint::new(house.endpoint)?,
+            policy: PolicyId::new(1),
+        };
+        self.snapshot_listing(house, entry)
+    }
+
+    /// As [`Kit::house_snapshot`], but the one proxy is a miner's: `hotkey` with `uid` (its
+    /// `SN46_HOTKEY` must be `hotkey`), so its settlements owe the miner (local money checks).
+    pub fn miner_snapshot(
+        &self,
+        house: &House<'_>,
+        hotkey: sn46_types::ids::Hotkey,
+        uid: sn46_types::ids::Uid,
+    ) -> Result<SignedSnapshot, KitError> {
+        let entry = ProxyEntry::Miner {
+            hotkey,
+            uid,
+            coldkey: sn46_types::ids::Coldkey::from_public_key([0x5c; 32]),
+            endpoint: Endpoint::new(house.endpoint)?,
+            policy: PolicyId::new(1),
+        };
+        self.snapshot_listing(house, entry)
+    }
+
+    /// A snapshot listing several miners' proxies, each at its own endpoint (a local stack with
+    /// more than one proxy); otherwise as [`Kit::miner_snapshot`].
+    pub fn miners_snapshot(
+        &self,
+        house: &House<'_>,
+        miners: &[(sn46_types::ids::Hotkey, sn46_types::ids::Uid, &str)],
+    ) -> Result<SignedSnapshot, KitError> {
+        debug_assert!(!miners.is_empty());
+        let mut entries = Vec::with_capacity(miners.len());
+        for &(hotkey, uid, endpoint) in miners {
+            entries.push(ProxyEntry::Miner {
+                hotkey,
+                uid,
+                coldkey: sn46_types::ids::Coldkey::from_public_key([0x5c; 32]),
+                endpoint: Endpoint::new(endpoint)?,
+                policy: PolicyId::new(1),
+            });
+        }
+        self.snapshot_entries(house, entries)
+    }
+
+    fn snapshot_listing(
+        &self,
+        house: &House<'_>,
+        entry: ProxyEntry,
+    ) -> Result<SignedSnapshot, KitError> {
+        self.snapshot_entries(house, vec![entry])
+    }
+
+    fn snapshot_entries(
+        &self,
+        house: &House<'_>,
+        entries: Vec<ProxyEntry>,
+    ) -> Result<SignedSnapshot, KitError> {
+        let House { version, now, endpoint: _, providers, os, image } = *house;
         let card = RateCard::new(
             RateVersion::new(1),
             Model::DeepSeekV41Flash,
@@ -115,10 +187,7 @@ impl Kit {
         let parts = SnapshotParts {
             version,
             issued_at: now,
-            proxies: vec![ProxyEntry::House {
-                endpoint: Endpoint::new(endpoint)?,
-                policy: PolicyId::new(1),
-            }],
+            proxies: entries,
             policies: vec![Policy {
                 id: PolicyId::new(1),
                 dev: true,
