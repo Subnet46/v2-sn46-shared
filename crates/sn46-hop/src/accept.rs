@@ -123,6 +123,11 @@ impl Acceptor {
         self.payee = Some(payee);
     }
 
+    /// No payee: every envelope is refused until a snapshot names one again (fail closed).
+    pub fn clear_payee(&mut self) {
+        self.payee = None;
+    }
+
     pub fn revocations(&self) -> &RevocationList {
         &self.revoked
     }
@@ -413,6 +418,13 @@ impl AcceptorShards {
     pub fn set_payee(&self, payee: Payee) {
         for shard in &self.shards {
             lock(shard).set_payee(payee);
+        }
+    }
+
+    /// Clears the payee on every shard: a snapshot that no longer names this proxy stops it.
+    pub fn clear_payee(&self) {
+        for shard in &self.shards {
+            lock(shard).clear_payee();
         }
     }
 
