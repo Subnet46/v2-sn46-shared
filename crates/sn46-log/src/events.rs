@@ -3,7 +3,7 @@
 
 use sn46_types::ids::{
     AttemptNo, Block, CustomerId, EpochId, Hotkey, Provider, ProxyIdentity, RequestId,
-    RouterInstance, SlotId, Uid,
+    RouterInstance, SlotId, SlotNo, Uid,
 };
 use sn46_types::outcome::{AttemptFailure, FaultSide};
 use sn46_types::units::{Charge, Owed};
@@ -494,6 +494,30 @@ events! {
         KeyClosed {
             provider: Provider, group: u16, status: u16, for_secs: u32,
         } => Warn, "provider key closed", routine(30), 5;
+        // An attempt that ends before or while the proxy reads its body or sends its answer
+        // (issue 07). The ids are what the envelope header claims: the body is read before the
+        // envelope can be verified, so they correlate with the router's lines and prove nothing.
+        // `bytes` is the attempt body read so far; `elapsed_ms` counts from the request's arrival.
+
+        /// The body did not arrive whole within the upload deadline.
+        UploadTimedOut {
+            rid: Opt<RequestId>, attempt: Opt<AttemptNo>, slot: Opt<SlotNo>, bytes: u64,
+            elapsed_ms: u32,
+        } => Warn, "attempt upload deadline passed", routine(30), 20;
+        /// Reading the body failed: too large, the stream reset with an error, the connection
+        /// lost, or a protocol error.
+        BodyReadFailed {
+            rid: Opt<RequestId>, attempt: Opt<AttemptNo>, slot: Opt<SlotNo>, bytes: u64,
+            elapsed_ms: u32, why: &'static str,
+        } => Warn, "attempt body read failed", routine(60), 20;
+        /// The router cancelled the attempt (reset its stream, or its connection went):
+        /// `stage` is `budget` (waiting for its share of the body memory), `upload`, `provider`
+        /// (before the provider answered) or `answer`. A lost hedge ends this way, so it is
+        /// routine traffic.
+        AttemptCancelled {
+            rid: Opt<RequestId>, attempt: Opt<AttemptNo>, slot: Opt<SlotNo>,
+            stage: &'static str, bytes: u64, elapsed_ms: u32,
+        } => Info, "attempt cancelled by the router", Class::Ignore, 50;
     }
 }
 
