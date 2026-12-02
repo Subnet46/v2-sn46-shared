@@ -3,10 +3,10 @@
 
 use sn46_types::attest::{ENVELOPE_LEN, Envelope, EnvelopeError};
 use sn46_types::epoch::{ConsensusMode, Pool, PoolInputs, RowError, WeightRow};
-use sn46_types::ids::{EpochId, Model, Provider, Uid, UnixMillis};
+use sn46_types::ids::{EpochId, Model, Provider, RateVersion, Uid, UnixMillis};
 use sn46_types::request::{AffinityKey, OutputLimit};
 use sn46_types::routing::{AdmissionLimits, AdmissionSpec, LimitsError};
-use sn46_types::units::{CustomerSide, Rate, RateCard};
+use sn46_types::units::{CustomerSide, PerToken, Rate, RateCard};
 
 fn uid(n: u16) -> Uid {
     Uid::new(n)
@@ -110,11 +110,17 @@ fn rows_pools_rates_and_epochs_read_from_outside_are_validated() {
         )
         .is_err()
     );
-    let card = r#"{"version":1,"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","price":{"prompt":1,"cached":1,"completion":1},"payout":{"prompt":5,"cached":1,"completion":1}}"#;
-    assert!(serde_json::from_str::<RateCard>(card).is_err(), "payout above price");
-    assert!(
-        serde_json::from_str::<RateCard>(&card.replace(r#""prompt":5"#, r#""prompt":1"#)).is_ok()
-    );
+    let rate = |prompt| PerToken { prompt, cached: 1, completion: 1 };
+    let card = |payout| {
+        RateCard::new(
+            RateVersion::new(1),
+            Model::DeepSeekV41Flash,
+            Rate::new(rate(1)).unwrap(),
+            Rate::new(rate(payout)).unwrap(),
+        )
+    };
+    assert!(card(5).is_err(), "payout above price");
+    assert!(card(1).is_ok());
 
     assert!(
         serde_json::from_str::<EpochId>(r#"{"network":"local","netuid":46,"start":10,"end":3}"#)

@@ -89,6 +89,10 @@ pub struct AttemptFacts {
     pub ttft_ms: u32,
     pub tokens_per_sec: u32,
     pub hedge: crate::record::HedgeRole,
+    /// The speed factor control published for this miner and provider, as the router held it
+    /// when it chose the slot; `None` before control has one (a miner on probation). Sets the
+    /// miner's bonus over its provider's cost (ADR 0003 addendum).
+    pub speed: Option<crate::routing::SpeedStep>,
 }
 
 impl Settlement {
@@ -126,7 +130,8 @@ impl Settlement {
         let shortfall = priced.checked_sub(charged).unwrap_or(Amount::ZERO);
         // Our own keys (the house) are paid nothing: the cost is ours (P3).
         let pays = self.served.pays_miner() && self.attempt.payee != Payee::House;
-        let owed = if pays { rate.payout().priced(tokens) } else { Amount::ZERO };
+        let (provider, speed) = (self.attempt.provider, self.attempt.speed);
+        let owed = if pays { rate.owed(provider, speed, tokens) } else { Amount::ZERO };
         let settled = Settled { priced, charged, shortfall, owed, fresh: true };
         settled.debug_check(held);
         // The decisions, restated as checks.
@@ -140,9 +145,7 @@ impl Settlement {
                 "a miner is not paid for a stream it broke"
             );
         }
-        if self.served.charges_customer() {
-            debug_assert!(owed.units() <= priced.units(), "payout rate never exceeds the price");
-        }
+        debug_assert!(owed <= rate.owed_ceiling(tokens), "within the card's ceiling");
         settled
     }
 }
@@ -240,6 +243,7 @@ mod tests {
             ttft_ms: 0,
             tokens_per_sec: 0,
             hedge: crate::record::HedgeRole::None,
+            speed: None,
         };
         let s = Settlement::new(hold(held, funding), facts, served).compute();
         (s.charged.units().get(), s.owed.units().get(), s.shortfall.units().get())
@@ -256,6 +260,7 @@ mod tests {
             ttft_ms: 0,
             tokens_per_sec: 0,
             hedge: crate::record::HedgeRole::None,
+            speed: None,
         };
         let served = Served::Completed { provider: t(1_000, 500), ours: None };
         let s = Settlement::new(hold(1_000_000_000, Funding::Cash), house, served).compute();

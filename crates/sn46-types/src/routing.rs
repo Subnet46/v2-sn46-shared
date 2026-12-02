@@ -57,8 +57,9 @@ pub struct SlotView {
     pub group: u16,
     /// The group's capacity as last learned (from the proxy under R1).
     pub capacity: u32,
-    /// The speed factor the control plane published for this miner and provider (R2; T3).
-    pub speed: SpeedStep,
+    /// The speed factor the control plane published for this miner and provider (R2; T3);
+    /// `None` until it publishes one. Routed as 1.0 then, and paid the smallest bonus.
+    pub speed: Option<SpeedStep>,
     /// Who is paid if it serves: a miner's UID, or the house (our own keys, P3 Q1). Promo money
     /// goes only to the house; cash falls back to it.
     pub payee: Payee,

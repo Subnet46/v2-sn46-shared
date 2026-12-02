@@ -11,7 +11,7 @@
 //!   0  magic "S46R"        4     88  part 0: lease token  8     192  miner hotkey     32
 //!   4  version             1     96  part 0: units        8     224  slot number       2
 //!   5  kind                1    104  part 1: lease token  8     226  provider code     1
-//!   6  outcome code        1    112  part 1: units        8     227  model code        1
+//!   6  outcome, speed      1    112  part 1: units        8     227  model code        1
 //!   7  flags               1    120  time, unix millis    8     228  rate version      4
 //!   8  sequence number     8    128  billed tokens       32     232  attempt           1
 //!  16  request id         16    160  our token count     32     233  router instance   2
@@ -27,6 +27,9 @@
 //!  72  shortfall           8
 //!  80  owed to the miner   8
 //! ```
+//! Byte 6 holds the outcome code in its low four bits and the speed step the miner's bonus was
+//! priced at in its high four (0 none, 1 to 5 the steps from 0.5 to 1.5; ADR 0003 addendum).
+//! Records written before cost-plus have 0 there, and read as "no speed factor".
 //! A house payee (our own keys) has a zero hotkey, slot and uid. A return uses the settlement's
 //! offsets for customer, lease, amount, time and router instance; the rest is zero.
 //! All integers little-endian. One spelling per record: decoding re-encodes and compares, so a
@@ -41,6 +44,7 @@ use crate::ids::{
 use crate::money::{Funding, Settled};
 use crate::outcome::{FaultSide, Served};
 use crate::request::Caller;
+use crate::routing::SpeedStep;
 use crate::units::{Amount, Charge, Owed, TokenCounts, Tokens, Units};
 
 /// The units of a charge, for arithmetic.
@@ -170,6 +174,9 @@ pub struct SettlementFields {
     /// Whether this attempt raced a hedge, and how it came out (ADR 0014): a winner carries the
     /// customer charge, a loser carries only what we pay the miner for its prompt.
     pub hedge: HedgeRole,
+    /// The speed step the miner's bonus was priced at; `None` when control had no factor for it.
+    /// With the provider and the rate version, what the auditor recomputes `owed` from.
+    pub speed: Option<SpeedStep>,
     /// Rebuilt after a router crash from a proxy's completion memory, billed as our side (C8).
     pub recovered: bool,
     pub at: UnixMillis,
@@ -266,9 +273,6 @@ impl SettlementFields {
         if !self.served.pays_miner() && self.owed.units().get() != 0 {
             return Err(RecordError::Money);
         }
-        if self.served.charges_customer() && self.owed.units().get() > priced {
-            return Err(RecordError::Money);
-        }
         // A rebuilt record and a lost hedge are on us: the customer is never charged for them
         // (C8, ADR 0014).
         if (self.recovered || self.hedge == HedgeRole::Loser) && priced != 0 {
@@ -352,6 +356,33 @@ impl LeaseReturn {
     }
     pub const fn fields(&self) -> &LeaseReturnFields {
         &self.0
+    }
+}
+
+/// Where the speed code sits in the outcome byte.
+const SPEED_SHIFT: u8 = 4;
+const OUTCOME_MASK: u8 = 0b0000_1111;
+
+const fn speed_code(speed: Option<SpeedStep>) -> u8 {
+    match speed {
+        None => 0,
+        Some(SpeedStep::Half) => 1,
+        Some(SpeedStep::ThreeQuarters) => 2,
+        Some(SpeedStep::One) => 3,
+        Some(SpeedStep::OneAndAQuarter) => 4,
+        Some(SpeedStep::OneAndAHalf) => 5,
+    }
+}
+
+const fn speed_from(code: u8) -> Result<Option<SpeedStep>, RecordError> {
+    match code {
+        0 => Ok(None),
+        1 => Ok(Some(SpeedStep::Half)),
+        2 => Ok(Some(SpeedStep::ThreeQuarters)),
+        3 => Ok(Some(SpeedStep::One)),
+        4 => Ok(Some(SpeedStep::OneAndAQuarter)),
+        5 => Ok(Some(SpeedStep::OneAndAHalf)),
+        _ => Err(RecordError::Code),
     }
 }
 
@@ -531,8 +562,9 @@ fn put_settle(put: &mut Put, seq: Seq, f: &SettlementFields) {
         flags |= FLAG_RECOVERED;
     }
     flags |= f.hedge.code() << HEDGE_SHIFT;
+    debug_assert!(code <= OUTCOME_MASK, "outcome codes fit the low four bits");
     put.u8(KIND_SETTLE);
-    put.u8(code);
+    put.u8(code | (speed_code(f.speed) << SPEED_SHIFT));
     put.u8(flags);
     put.u64(seq.get());
     put.bytes(&f.request.to_bytes());
@@ -569,10 +601,11 @@ fn put_settle(put: &mut Put, seq: Seq, f: &SettlementFields) {
     debug_assert_eq!(put.at, CHECKSUM_AT, "the fields fill the record exactly");
 }
 
-fn take_settle(take: &mut Take<'_>, code: u8, flags: u8) -> Result<SettlementRecord, RecordError> {
+fn take_settle(take: &mut Take<'_>, byte: u8, flags: u8) -> Result<SettlementRecord, RecordError> {
     if flags & FLAG_LAST != 0 {
         return Err(RecordError::Reserved);
     }
+    let (code, speed) = (byte & OUTCOME_MASK, speed_from(byte >> SPEED_SHIFT)?);
     let request = RequestId::from_bytes(take.array());
     let caller = Caller { customer: CustomerId::new(take.u64()), key: KeyId::new(take.u64()) };
     let (held, priced) = (take.charge(), take.charge());
@@ -627,6 +660,7 @@ fn take_settle(take: &mut Take<'_>, code: u8, flags: u8) -> Result<SettlementRec
         tokens_per_sec,
         hedge: HedgeRole::from_code((flags & HEDGE_MASK) >> HEDGE_SHIFT)
             .ok_or(RecordError::Code)?,
+        speed,
         recovered: flags & FLAG_RECOVERED != 0,
         at,
     })
@@ -692,8 +726,11 @@ mod tests {
         )
         .unwrap();
         let priced = card.price().priced(tokens());
-        let owed =
-            if payee == Payee::House { Amount::ZERO } else { card.payout().priced(tokens()) };
+        let owed = if payee == Payee::House {
+            Amount::ZERO
+        } else {
+            card.owed(Provider::Surplus, None, tokens())
+        };
         let slot = match payee {
             Payee::House => None,
             Payee::Uid(_) => Some(SlotId {
@@ -723,6 +760,7 @@ mod tests {
             ttft_ms: 812,
             tokens_per_sec: 95,
             hedge: HedgeRole::Winner,
+            speed: Some(SpeedStep::OneAndAQuarter),
             recovered: false,
             at: UnixMillis::new(1_764_000_000_000),
         }
@@ -788,6 +826,49 @@ mod tests {
         let mut slotless_miner = fields(Payee::Uid(Uid::new(1)));
         slotless_miner.slot = None;
         assert_eq!(SettlementRecord::new(slotless_miner), Err(RecordError::Payee));
+    }
+
+    #[test]
+    fn every_speed_step_round_trips_and_none_keeps_the_old_spelling() {
+        let steps = [
+            None,
+            Some(SpeedStep::Half),
+            Some(SpeedStep::ThreeQuarters),
+            Some(SpeedStep::One),
+            Some(SpeedStep::OneAndAQuarter),
+            Some(SpeedStep::OneAndAHalf),
+        ];
+        for speed in steps {
+            let f = SettlementFields { speed, ..fields(Payee::Uid(Uid::new(12))) };
+            let spooled = SpoolRecord {
+                seq: Seq::new(5),
+                body: Body::Settle(SettlementRecord::new(f).unwrap()),
+            };
+            let bytes = spooled.to_bytes();
+            assert_eq!(SpoolRecord::from_bytes(&bytes), Ok(spooled), "{speed:?}");
+            if speed.is_none() {
+                assert_eq!(bytes[6], 0, "a record without a factor is spelled as before cost-plus");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_speed_code_is_refused() {
+        let record = SettlementRecord::new(fields(Payee::Uid(Uid::new(12)))).unwrap();
+        let good = SpoolRecord { seq: Seq::new(5), body: Body::Settle(record) }.to_bytes();
+        let mut bad = good;
+        bad[6] = 6 << 4;
+        let sum = xxh3_64(&bad[..CHECKSUM_AT]);
+        bad[CHECKSUM_AT..].copy_from_slice(&sum.to_le_bytes());
+        assert_eq!(SpoolRecord::from_bytes(&bad), Err(RecordError::Code));
+    }
+
+    #[test]
+    fn a_miner_may_be_owed_more_than_the_customer_was_priced() {
+        // Cost-plus on a dear provider (ADR 0003 addendum): emission pays first.
+        let mut f = fields(Payee::Uid(Uid::new(12)));
+        f.owed = Amount::new(Units::new(units_of(f.priced).saturating_mul(2)));
+        assert!(SettlementRecord::new(f).is_ok());
     }
 
     #[test]

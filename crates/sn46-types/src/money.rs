@@ -97,7 +97,8 @@ pub struct Settled {
     pub charged: Charge,
     /// `priced - charged`: the hold was too small. Recorded, never silently dropped.
     pub shortfall: Charge,
-    /// Payout rate x tokens, when the outcome pays the miner; else zero.
+    /// What the card owes the miner for these tokens (`RateCard::owed`), when the outcome pays
+    /// the miner; else zero.
     pub owed: Owed,
     /// False when this request had already been settled and the stored result was returned.
     pub fresh: bool,

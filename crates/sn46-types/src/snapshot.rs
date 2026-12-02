@@ -14,7 +14,7 @@ use crate::ids::{Coldkey, Hotkey, Model, Provider, Uid, UnixSecs};
 use crate::release::{RELEASES_MAX, SignedRelease};
 use crate::request::ServingMode;
 use crate::trust::SignedRevocations;
-use crate::units::{MinerSide, Rate, RateCard};
+use crate::units::{MinerSide, Payout, ProviderCosts, Rate, RateCard};
 
 /// Limits on every list, so a snapshot is bounded whoever built it.
 pub const SNAPSHOT_BYTES_MAX: usize = 8 * 1024 * 1024;
@@ -50,6 +50,8 @@ pub enum SnapshotError {
     Revocations,
     #[error("a release record does not decode")]
     Release,
+    #[error("a rate card does not build, or a cost-plus card's costs miss a whitelisted provider")]
+    Rates,
     #[error("the bytes are not the canonical spelling of the snapshot")]
     NotCanonical,
 }
@@ -397,7 +399,24 @@ impl Snapshot {
         if self.proxies.iter().any(|p| self.policy(p.policy()).is_none()) {
             return Err(SnapshotError::UnknownPolicy);
         }
+        if !self.rates.iter().all(|entry| self.cost_plus_holds(entry)) {
+            return Err(SnapshotError::Rates);
+        }
         Ok(())
+    }
+
+    /// A cost-plus card's costs are exactly the entry's `provider_costs`, and name every provider
+    /// the whitelist carries for its model: a miner is never routed to a provider it cannot be
+    /// priced for. A posted card is not checked here.
+    fn cost_plus_holds(&self, entry: &RateEntry) -> bool {
+        let Payout::CostPlus(costs) = entry.card.payout() else { return true };
+        let same = ProviderCosts::new(&entry.provider_costs).as_ref() == Ok(costs);
+        let whitelisted = self
+            .whitelist
+            .iter()
+            .filter(|row| row.model == entry.card.model())
+            .all(|row| costs.get(row.provider).is_some());
+        same && whitelisted
     }
 
     fn check_order(&self) -> Result<(), SnapshotError> {
@@ -471,9 +490,10 @@ mod wire {
     use crate::attest::{Measurement, OsMeasurements};
     use crate::hex::{hex, unhex, unhex_vec};
     use crate::ids::{Coldkey, Hotkey, Provider, Uid, UnixSecs};
+    use crate::ids::{Model, RateVersion};
     use crate::release::{ReleaseRecord, SignedRelease};
     use crate::trust::{RevocationList, SignedRevocations};
-    use crate::units::{MinerSide, Rate, RateCard};
+    use crate::units::{CustomerSide, MinerSide, Payout, Rate, RateCard};
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -529,8 +549,40 @@ mod wire {
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Rates {
-        card: RateCard,
+        card: Card,
         provider_costs: Vec<Cost>,
+    }
+
+    /// A rate card as every snapshot reader since launch reads it. A cost-plus card is written
+    /// with a zero `payout` (a posted card never has one) and its costs are `provider_costs`, so
+    /// a proxy built before cost-plus still reads the snapshot byte for byte.
+    #[derive(Serialize, Deserialize)]
+    struct Card {
+        version: RateVersion,
+        model: Model,
+        price: Rate<CustomerSide>,
+        payout: Rate<MinerSide>,
+    }
+
+    fn card_doc(card: &RateCard) -> Card {
+        let payout = match card.payout() {
+            Payout::Posted(rate) => *rate,
+            Payout::CostPlus(_) => Rate::ZERO,
+        };
+        debug_assert!(matches!(card.payout(), Payout::CostPlus(_)) == payout.is_zero());
+        Card { version: card.version(), model: card.model(), price: *card.price(), payout }
+    }
+
+    fn card_from(
+        card: Card,
+        costs: &[(Provider, Rate<MinerSide>)],
+    ) -> Result<RateCard, SnapshotError> {
+        let built = if card.payout.is_zero() {
+            RateCard::cost_plus(card.version, card.model, card.price, costs)
+        } else {
+            RateCard::new(card.version, card.model, card.price, card.payout)
+        };
+        built.map_err(|_| SnapshotError::Rates)
     }
 
     #[derive(Serialize, Deserialize)]
@@ -579,7 +631,7 @@ mod wire {
                     .rates
                     .iter()
                     .map(|r| Rates {
-                        card: r.card,
+                        card: card_doc(&r.card),
                         provider_costs: r
                             .provider_costs
                             .iter()
@@ -680,15 +732,12 @@ mod wire {
                 rates: self
                     .rates
                     .into_iter()
-                    .map(|r| RateEntry {
-                        card: r.card,
-                        provider_costs: r
-                            .provider_costs
-                            .into_iter()
-                            .map(|c| (c.provider, c.cost))
-                            .collect(),
+                    .map(|r| {
+                        let provider_costs: Vec<_> =
+                            r.provider_costs.into_iter().map(|c| (c.provider, c.cost)).collect();
+                        Ok(RateEntry { card: card_from(r.card, &provider_costs)?, provider_costs })
                     })
-                    .collect(),
+                    .collect::<Result<_, SnapshotError>>()?,
                 speed: self
                     .speed
                     .into_iter()
@@ -822,6 +871,39 @@ mod tests {
             s.policy(PolicyId::new(1)).map(|p| p.images.clone()),
             Some(vec![[4; 32], [5; 32]])
         );
+    }
+
+    fn cost_plus(costs: &[(Provider, Rate<MinerSide>)]) -> SnapshotParts {
+        let mut p = parts();
+        let price = Rate::new(PerToken { prompt: 3, cached: 1, completion: 12 }).unwrap();
+        let card = RateCard::cost_plus(RateVersion::new(2), Model::DeepSeekV41Flash, price, costs)
+            .unwrap();
+        p.rates = vec![RateEntry { card, provider_costs: costs.to_vec() }];
+        p
+    }
+
+    #[test]
+    fn a_cost_plus_card_travels_as_a_zero_payout_that_older_readers_accept() {
+        let cost = Rate::new(PerToken { prompt: 1, cached: 1, completion: 5 }).unwrap();
+        let s = Snapshot::new(cost_plus(&[(Provider::Surplus, cost)])).unwrap();
+        let bytes = s.to_bytes();
+        assert_eq!(Snapshot::parse(&bytes), Ok(s.clone()));
+        // The card's spelling is the launch spelling: version, model, price and a payout that is
+        // at most the price (zero), so a proxy built before cost-plus reads it byte for byte.
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(r#""payout":{"prompt":0,"cached":0,"completion":0}}"#), "{text}");
+        assert!(matches!(s.rates()[0].card.payout(), Payout::CostPlus(_)));
+    }
+
+    #[test]
+    fn a_cost_plus_card_must_price_every_whitelisted_provider_and_match_its_costs() {
+        let cost = Rate::new(PerToken { prompt: 1, cached: 1, completion: 5 }).unwrap();
+        // The whitelist carries Surplus; a card costing only DeepInfra cannot pay its miners.
+        let missing = cost_plus(&[(Provider::DeepInfra, cost)]);
+        assert_eq!(Snapshot::new(missing), Err(SnapshotError::Rates));
+        let mut differ = cost_plus(&[(Provider::Surplus, cost)]);
+        differ.rates[0].provider_costs.push((Provider::DeepInfra, cost));
+        assert_eq!(Snapshot::new(differ), Err(SnapshotError::Rates));
     }
 
     #[test]

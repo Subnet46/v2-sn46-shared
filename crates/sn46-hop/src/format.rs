@@ -13,6 +13,7 @@ use sn46_types::ids::{
 use sn46_types::outcome::{FaultSide, Served};
 use sn46_types::record::{HedgeRole, LeasePart, RecordError, SettlementFields, SettlementRecord};
 use sn46_types::request::{Caller, OutputLimit};
+use sn46_types::routing::SpeedStep;
 use sn46_types::units::{Charge, Owed, RateCard};
 use sn46_types::units::{TokenCounts, Tokens};
 use sn46_types::upstream::{Billing, RAW_MODEL_BYTES_MAX};
@@ -340,11 +341,13 @@ impl Completion {
     /// side. The customer is not charged; the miner is paid on the provider's usage, or, without
     /// it, on the envelope's prompt bound and the proxy's own output count. `hotkey` is the
     /// payee's, from the snapshot (`None` for the house); the caller's key id is not in the
-    /// envelope, so a recovered record names key 0, which no real key has.
+    /// envelope, so a recovered record names key 0, which no real key has. `speed` is the speed
+    /// factor the router's snapshot holds for the payee and provider now: it sets the bonus.
     pub fn recovered(
         &self,
         hotkey: Option<Hotkey>,
         rate: &RateCard,
+        speed: Option<SpeedStep>,
         at: UnixMillis,
     ) -> Result<SettlementRecord, RecordError> {
         // A card of another version would reprice the miner silently and record the wrong version.
@@ -363,7 +366,8 @@ impl Completion {
             (Payee::Uid(_), Some(hotkey)) => Some(SlotId { hotkey, no: self.slot }),
             _ => return Err(RecordError::Payee),
         };
-        let owed = if slot.is_some() { rate.payout().priced(tokens) } else { Owed::ZERO };
+        let paid = slot.is_some();
+        let owed = if paid { rate.owed(self.provider, speed, tokens) } else { Owed::ZERO };
         debug_assert!(tokens.completion() <= u64::from(self.limit_tokens));
         SettlementRecord::new(SettlementFields {
             request: self.request,
@@ -387,6 +391,7 @@ impl Completion {
             ttft_ms: self.timings.ttft_ms,
             tokens_per_sec: self.timings.tokens_per_sec,
             hedge: HedgeRole::None,
+            speed,
             recovered: true,
             at,
         })
