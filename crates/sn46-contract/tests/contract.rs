@@ -11,6 +11,7 @@ use sn46_hop::kit::House;
 use sn46_hop::signed::{OpenError, SignedSnapshot, Trust};
 use sn46_types::ids::{Hotkey, Model, Provider, ProxyIdentity, RateVersion, UnixMillis, UnixSecs};
 use sn46_types::record::{Body, RecordError, Seq, SpoolRecord};
+use sn46_types::routing::SpeedStep;
 use sn46_types::trust::{DelegationError, RevocationList, SignedRevocations};
 use sn46_types::units::{Charge, PerToken, Rate, RateCard, Tokens};
 
@@ -123,22 +124,26 @@ fn a_lost_settlement_is_rebuilt_from_a_completion_page() {
     let remembered = router.recover(&proxy, 0).unwrap();
     let entry = &remembered[0];
     assert_eq!((entry.provider, entry.group), (common::SERVED_BY, common::SERVED_GROUP));
-    let card = RateCard::new(
+    // Cost-plus: the Surplus miner is paid its cost plus the bonus for its speed step.
+    let cost = Rate::new(PerToken { prompt: 2, cached: 1, completion: 10 }).unwrap();
+    let card = RateCard::cost_plus(
         RateVersion::new(1),
         Model::DeepSeekV41Flash,
         Rate::new(PerToken { prompt: 3, cached: 1, completion: 12 }).unwrap(),
-        Rate::new(PerToken { prompt: 2, cached: 1, completion: 10 }).unwrap(),
+        &[(Provider::Surplus, cost)],
     )
     .unwrap();
+    let fast = Some(SpeedStep::OneAndAHalf);
     let hotkey = Hotkey::from_public_key([5; 32]);
-    let record = entry.recovered(Some(hotkey), &card, UnixMillis::new(9)).unwrap();
+    let record = entry.recovered(Some(hotkey), &card, fast, UnixMillis::new(9)).unwrap();
     let f = record.fields();
     assert!(f.recovered, "marked as rebuilt");
     assert_eq!(f.charged, Charge::ZERO, "our side: the customer is not charged");
     // Paid on the envelope's prompt bound and the proxy's own output count.
-    let paid =
-        card.payout().priced(Tokens::uncached(u64::from(sent.envelope.billing.prompt_bound), 25));
-    assert_eq!(f.owed, paid);
+    let tokens = Tokens::uncached(u64::from(sent.envelope.billing.prompt_bound), 25);
+    let paid = cost.priced(tokens).units().get() * 12_000 / 10_000;
+    assert_eq!(f.owed.units().get(), paid, "cost plus 20% at the fastest step");
+    assert_eq!(f.speed, fast, "the step is recorded for the auditor");
     assert_eq!(
         (f.request, f.provider, f.slot.map(|s| s.hotkey)),
         (sent.envelope.request, Provider::Surplus, Some(hotkey))
@@ -146,7 +151,7 @@ fn a_lost_settlement_is_rebuilt_from_a_completion_page() {
     let spooled = SpoolRecord { seq: Seq::FIRST, body: Body::Settle(record) };
     assert_eq!(SpoolRecord::from_bytes(&spooled.to_bytes()), Ok(spooled));
     // A miner's entry without its hotkey cannot be rebuilt.
-    assert!(entry.recovered(None, &card, UnixMillis::new(9)).is_err());
+    assert!(entry.recovered(None, &card, fast, UnixMillis::new(9)).is_err());
     // Nor against a card of another version: it would reprice the miner silently.
     assert_eq!(sent.envelope.billing.rate, RateVersion::new(1));
     let newer = RateCard::new(
@@ -156,7 +161,10 @@ fn a_lost_settlement_is_rebuilt_from_a_completion_page() {
         Rate::new(PerToken { prompt: 2, cached: 1, completion: 10 }).unwrap(),
     )
     .unwrap();
-    assert_eq!(entry.recovered(Some(hotkey), &newer, UnixMillis::new(9)), Err(RecordError::Rate));
+    assert_eq!(
+        entry.recovered(Some(hotkey), &newer, fast, UnixMillis::new(9)),
+        Err(RecordError::Rate)
+    );
     // Whatever the proxy reports, a lost attempt is paid at most for the envelope's prompt bound
     // and output limit.
     let liar = Completion {
@@ -164,10 +172,10 @@ fn a_lost_settlement_is_rebuilt_from_a_completion_page() {
         own_output: u64::MAX,
         ..entry.clone()
     };
-    let record = liar.recovered(Some(hotkey), &card, UnixMillis::new(9)).unwrap();
+    let record = liar.recovered(Some(hotkey), &card, fast, UnixMillis::new(9)).unwrap();
     let bound = u64::from(sent.envelope.billing.prompt_bound);
     let ceiling = Tokens::uncached(bound, u64::from(sent.envelope.limit_tokens));
-    assert_eq!(record.fields().owed, card.payout().priced(ceiling));
+    assert_eq!(record.fields().owed, card.owed(Provider::Surplus, fast, ceiling));
 }
 
 #[test]

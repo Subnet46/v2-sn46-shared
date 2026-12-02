@@ -354,7 +354,6 @@ impl HoldBound {
         let worst = rate.price().priced(tokens);
         // Nothing is cached in the worst case, so no real usage within the bound can cost more.
         debug_assert_eq!(tokens.fresh(), self.prompt_tokens);
-        debug_assert!(rate.payout().priced(tokens).units() <= worst.units());
         worst
     }
 }
@@ -363,8 +362,8 @@ impl HoldBound {
 mod tests {
     use super::*;
     use crate::ids::RateVersion;
+    use crate::units::PerToken;
     use crate::units::Rate;
-    use crate::units::{PerToken, TokenCounts};
 
     const M: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
     fn caller() -> Caller {

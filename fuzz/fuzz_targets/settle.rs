@@ -9,6 +9,7 @@ use sn46_types::ids::{
 use sn46_types::money::{Funding, HeldTerms};
 use sn46_types::outcome::{AttemptFacts, FaultSide, Served, Settlement};
 use sn46_types::request::Caller;
+use sn46_types::routing::SpeedStep;
 use sn46_types::units::{Amount, PerToken, Rate, RateCard, TokenCounts, Tokens, Units};
 
 #[derive(Arbitrary, Debug)]
@@ -18,6 +19,9 @@ struct Input {
     payout: [u64; 3],
     held: u64,
     outcome: u8,
+    /// A cost-plus card, with `payout` as the provider's cost; else a posted one.
+    cost_plus: bool,
+    speed: u8,
     promo: bool,
 }
 
@@ -32,9 +36,22 @@ fuzz_target!(|input: Input| {
     else {
         return;
     };
-    let Ok(card) = RateCard::new(RateVersion::new(1), Model::DeepSeekV41Flash, price, payout)
-    else {
+    let (version, model) = (RateVersion::new(1), Model::DeepSeekV41Flash);
+    let card = if input.cost_plus {
+        RateCard::cost_plus(version, model, price, &[(Provider::DeepInfra, payout)])
+    } else {
+        RateCard::new(version, model, price, payout)
+    };
+    let Ok(card) = card else {
         return;
+    };
+    let speed = match input.speed % 6 {
+        0 => None,
+        1 => Some(SpeedStep::Half),
+        2 => Some(SpeedStep::ThreeQuarters),
+        3 => Some(SpeedStep::One),
+        4 => Some(SpeedStep::OneAndAQuarter),
+        _ => Some(SpeedStep::OneAndAHalf),
     };
     let caller = Caller { customer: CustomerId::new(1), key: KeyId::new(1) };
     let funding = if input.promo { Funding::Promo } else { Funding::Cash };
@@ -57,6 +74,7 @@ fuzz_target!(|input: Input| {
         ttft_ms: 0,
         tokens_per_sec: 0,
         hedge: sn46_types::record::HedgeRole::None,
+        speed,
     };
     let settled = Settlement::new(hold, facts, served).compute();
     assert!(settled.charged.units() <= held.units());
@@ -64,7 +82,7 @@ fuzz_target!(|input: Input| {
         settled.charged.units().get() + settled.shortfall.units().get(),
         settled.priced.units().get()
     );
-    assert!(settled.owed.units().get() <= card.payout().priced(tokens).units().get());
+    assert!(settled.owed <= card.owed_ceiling(tokens));
     match served {
         Served::Interrupted { side: FaultSide::Miner, .. } => {
             assert_eq!((settled.charged.units().get(), settled.owed.units().get()), (0, 0));
@@ -73,6 +91,13 @@ fuzz_target!(|input: Input| {
             assert_eq!(settled.charged.units().get(), 0)
         }
         // Funding never changes what a miner is owed: free credit is on us.
-        _ => assert_eq!(settled.owed, card.payout().priced(tokens)),
+        _ => assert_eq!(settled.owed, card.owed(Provider::DeepInfra, speed, tokens)),
+    }
+    if input.cost_plus && settled.owed.units().get() != 0 {
+        // Cost plus at least 10%, rounded down once (or saturated).
+        let cost = u128::from(payout.priced(tokens).units().get());
+        let owed = u128::from(settled.owed.units().get());
+        assert!(owed >= cost && (owed == u128::from(u64::MAX) || owed <= cost * 12 / 10));
+        assert!(owed == u128::from(u64::MAX) || owed >= cost * 11 / 10);
     }
 });
