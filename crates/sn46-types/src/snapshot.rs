@@ -399,23 +399,30 @@ impl Snapshot {
         if self.proxies.iter().any(|p| self.policy(p.policy()).is_none()) {
             return Err(SnapshotError::UnknownPolicy);
         }
-        if !self.rates.iter().all(|entry| self.cost_plus_holds(entry)) {
+        if !self.rates.iter().enumerate().all(|(at, entry)| self.cost_plus_holds(at, entry)) {
             return Err(SnapshotError::Rates);
         }
         Ok(())
     }
 
-    /// A cost-plus card's costs are exactly the entry's `provider_costs`, and name every provider
-    /// the whitelist carries for its model: a miner is never routed to a provider it cannot be
-    /// priced for. A posted card is not checked here.
-    fn cost_plus_holds(&self, entry: &RateEntry) -> bool {
+    /// A cost-plus card's costs are exactly the entry's `provider_costs`; and the model's newest
+    /// card, the one new requests are admitted under, names every provider the whitelist carries
+    /// for its model, so a miner is not routed to a provider it cannot be priced for. Older cards
+    /// stay as they were stored, for requests in flight and recovery: a provider whitelisted after
+    /// them is paid at their dearest cost (`RateCard::owed`). A posted card is not checked here.
+    fn cost_plus_holds(&self, at: usize, entry: &RateEntry) -> bool {
         let Payout::CostPlus(costs) = entry.card.payout() else { return true };
         let same = ProviderCosts::new(&entry.provider_costs).as_ref() == Ok(costs);
-        let whitelisted = self
-            .whitelist
-            .iter()
-            .filter(|row| row.model == entry.card.model())
-            .all(|row| costs.get(row.provider).is_some());
+        let model = entry.card.model();
+        // Sorted by (model, version): the newest of a model is the last of its run.
+        let newest = self.rates.get(at.saturating_add(1)).is_none_or(|n| n.card.model() != model);
+        debug_assert!(self.rates.get(at).is_some_and(|e| e.card == entry.card));
+        let whitelisted = !newest
+            || self
+                .whitelist
+                .iter()
+                .filter(|row| row.model == entry.card.model())
+                .all(|row| costs.get(row.provider).is_some());
         same && whitelisted
     }
 
@@ -904,6 +911,20 @@ mod tests {
         let mut differ = cost_plus(&[(Provider::Surplus, cost)]);
         differ.rates[0].provider_costs.push((Provider::DeepInfra, cost));
         assert_eq!(Snapshot::new(differ), Err(SnapshotError::Rates));
+        // Only the newest card per model must price the whitelist: an older card stored before a
+        // provider was whitelisted stays as it was, and a newer complete card repairs publication.
+        let mut history = cost_plus(&[(Provider::Surplus, cost)]);
+        let older = history.rates[0].card.with_version(RateVersion::new(1));
+        let older_costs = vec![(Provider::DeepInfra, cost)];
+        let older = RateCard::cost_plus(
+            RateVersion::new(1),
+            Model::DeepSeekV41Flash,
+            *older.price(),
+            &older_costs,
+        )
+        .unwrap();
+        history.rates.push(RateEntry { card: older, provider_costs: older_costs });
+        assert!(Snapshot::new(history).is_ok());
     }
 
     #[test]
