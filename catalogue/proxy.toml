@@ -63,3 +63,20 @@ starts = "provider key closed"
 field = "event=KeyClosed"
 class = "routine"
 floor = 30
+
+[[rule]]
+starts = "attempt upload deadline passed"
+field = "event=UploadTimedOut"
+class = "routine"
+floor = 30
+
+[[rule]]
+starts = "attempt body read failed"
+field = "event=BodyReadFailed"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "attempt cancelled by the router"
+field = "event=AttemptCancelled"
+class = "ignore"

@@ -178,6 +178,52 @@ fn a_line_is_what_the_watcher_expects() {
     assert!(fields.starts_with("event=SlotCooled slot="));
 }
 
+/// Issue 07: an attempt's upload ending early is one line with the claimed ids, the body bytes
+/// read and the time since arrival; ids the header did not carry are `-`.
+#[test]
+fn an_attempt_ending_during_its_upload_is_one_line_with_its_bytes_and_time() {
+    let ids = (Opt(Some(rid())), Opt(Some(AttemptNo::FIRST)), Opt(Some(SlotNo::new(3).unwrap())));
+    let cancelled = ProxyEvent::AttemptCancelled {
+        rid: ids.0,
+        attempt: ids.1,
+        slot: ids.2,
+        stage: "upload",
+        bytes: 1_048_576,
+        elapsed_ms: 4_200,
+    };
+    let l = line(&cancelled);
+    assert!(
+        l.ends_with(&format!(
+            "INFO sn46_proxy: attempt cancelled by the router event=AttemptCancelled rid={} \
+             attempt=1 slot=3 stage=upload bytes=1048576 elapsed_ms=4200",
+            rid()
+        )),
+        "{l}"
+    );
+    let timed_out = ProxyEvent::UploadTimedOut {
+        rid: Opt(None),
+        attempt: Opt(None),
+        slot: Opt(None),
+        bytes: 7,
+        elapsed_ms: 60_000,
+    };
+    assert!(line(&timed_out).ends_with(
+        "WARN sn46_proxy: attempt upload deadline passed event=UploadTimedOut rid=- attempt=- \
+         slot=- bytes=7 elapsed_ms=60000"
+    ));
+    let failed = ProxyEvent::BodyReadFailed {
+        rid: ids.0,
+        attempt: ids.1,
+        slot: ids.2,
+        bytes: 0,
+        elapsed_ms: 3,
+        why: "connection_lost",
+    };
+    let (level, message, fields) = parse_text(&line(&failed));
+    assert_eq!((level.as_str(), message.as_str()), ("WARN", "attempt body read failed"));
+    assert!(fields.ends_with("bytes=0 elapsed_ms=3 why=connection_lost"), "{fields}");
+}
+
 #[test]
 fn every_declared_event_is_well_formed_and_is_one_template() {
     let mut seen_names = std::collections::BTreeSet::new();
