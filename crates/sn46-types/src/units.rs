@@ -521,16 +521,15 @@ impl RateCard {
     ///
     /// Cost-plus: `cost(provider) x tokens x (10_000 + bonus_bp(speed)) / 10_000`, computed in
     /// 128 bits for the whole request and rounded down once (at most one unit, $1e-10, below the
-    /// exact figure per request). A provider without a cost row (the snapshot refuses a card
-    /// missing a whitelisted provider, so only a bug gets here) is paid at the card's dearest
-    /// costs: a miner who served is never paid nothing.
+    /// exact figure per request). A provider without a cost row is paid at the card's dearest
+    /// costs: a miner who served is never paid nothing. That happens for a request pinned to an
+    /// older card that lands on a provider whitelisted after it (the snapshot requires only the
+    /// newest card to price the whitelist), so it is an operating case, not a bug.
     pub fn owed(&self, provider: Provider, speed: Option<SpeedStep>, tokens: Tokens) -> Owed {
         match &self.payout {
             Payout::Posted(rate) => rate.priced(tokens),
             Payout::CostPlus(costs) => {
-                let cost = costs.get(provider);
-                debug_assert!(cost.is_some(), "every whitelisted provider has a cost row");
-                let cost = cost.unwrap_or_else(|| costs.dearest());
+                let cost = costs.get(provider).unwrap_or_else(|| costs.dearest());
                 plus_bonus(cost.priced(tokens), bonus_bp(speed))
             }
         }
@@ -675,6 +674,19 @@ mod tests {
         // Ten of them are 561 units: rounded once for the request, not per token.
         let ten = Tokens::new(TokenCounts { prompt: 10, cached: 10, completion: 0, reasoning: 0 });
         assert_eq!(card.owed(Provider::Surplus, None, ten.unwrap()).units().get(), 561);
+    }
+
+    #[test]
+    fn a_provider_the_card_does_not_price_is_paid_its_dearest_cost_plus_bonus() {
+        // A request pinned to an older card, served by a provider whitelisted after it.
+        let card = launch_card();
+        let t = million(1, 0, 1);
+        let dearest = card.owed(Provider::RedPill, None, t);
+        assert_eq!(card.owed(Provider::Telnyx, None, t), dearest);
+        assert_eq!(
+            card.owed(Provider::Telnyx, Some(SpeedStep::OneAndAHalf), t),
+            card.owed_ceiling(t)
+        );
     }
 
     #[test]
