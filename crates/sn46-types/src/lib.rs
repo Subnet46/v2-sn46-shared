@@ -1,4 +1,4 @@
-//! DRAFT for review: the vocabulary of SN46 v2 as Rust types and traits.
+//! The vocabulary of SN46 v2 as Rust types and traits.
 //!
 //! Two rules shape every type here.
 //!
