@@ -63,8 +63,13 @@ pub const RECORD_BYTES: usize = 256;
 const CHECKSUM_AT: usize = 248;
 /// Marks the start of a record. A zero-filled tail can never look like one.
 pub const RECORD_MAGIC: [u8; 4] = *b"S46R";
-/// The layout version this code writes, and the newest it reads.
-pub const RECORD_VERSION: u8 = 1;
+/// The newest layout version this code writes and reads. Version 2 is a settlement whose outcome
+/// byte carries a speed step; everything else is written as version 1, byte for byte as before
+/// cost-plus. So a reader built before it (a router rolled back) refuses a version 2 record as
+/// "written by newer code", never as damage, and keeps its spool (ADR 0003 addendum).
+pub const RECORD_VERSION: u8 = 2;
+/// The oldest layout version this code reads: records without a speed step.
+pub const RECORD_VERSION_FIRST: u8 = 1;
 /// How many leases one hold may draw from: the two a customer can have active during a renewal.
 pub const PARTS_MAX: usize = 2;
 
@@ -490,7 +495,7 @@ impl SpoolRecord {
         debug_assert!(self.seq != Seq::NONE, "sequence number 0 is not a record");
         let mut put = Put { buf: [0u8; RECORD_BYTES], at: 0 };
         put.bytes(&RECORD_MAGIC);
-        put.u8(RECORD_VERSION);
+        put.u8(self.version());
         match &self.body {
             Body::Settle(settle) => put_settle(&mut put, self.seq, settle.fields()),
             Body::Return(ret) => put_return(&mut put, self.seq, ret.fields()),
@@ -502,6 +507,14 @@ impl SpoolRecord {
         }
         debug_assert_eq!(Self::decode(&put.buf), Ok(*self), "what is written reads back");
         put.buf
+    }
+
+    /// The layout version this record is written in: 2 only for a settlement with a speed step.
+    pub const fn version(&self) -> u8 {
+        match &self.body {
+            Body::Settle(settle) if settle.0.speed.is_some() => RECORD_VERSION,
+            Body::Settle(_) | Body::Return(_) => RECORD_VERSION_FIRST,
+        }
     }
 
     /// A record from exactly [`RECORD_BYTES`] bytes. Never panics on any input.
@@ -525,8 +538,9 @@ impl SpoolRecord {
         if sum != stored {
             return Err(RecordError::Checksum);
         }
+        // Which version a record must have is checked by the re-encode in `from_bytes`.
         let version = take.u8();
-        if version != RECORD_VERSION {
+        if !(RECORD_VERSION_FIRST..=RECORD_VERSION).contains(&version) {
             return Err(RecordError::Version { found: version });
         }
         let kind = take.u8();
@@ -848,8 +862,35 @@ mod tests {
             assert_eq!(SpoolRecord::from_bytes(&bytes), Ok(spooled), "{speed:?}");
             if speed.is_none() {
                 assert_eq!(bytes[6], 0, "a record without a factor is spelled as before cost-plus");
+                assert_eq!(bytes[4], 1, "and keeps version 1");
+            } else {
+                assert_eq!(bytes[4], 2, "a speed step makes it version 2");
             }
         }
+    }
+
+    /// Re-spells a record's byte `at` as `value` with a fresh checksum.
+    fn respelled(mut bytes: [u8; RECORD_BYTES], at: usize, value: u8) -> [u8; RECORD_BYTES] {
+        bytes[at] = value;
+        let sum = xxh3_64(&bytes[..CHECKSUM_AT]);
+        bytes[CHECKSUM_AT..].copy_from_slice(&sum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_speed_step_only_in_version_2_and_version_3_is_newer_code() {
+        let record = SettlementRecord::new(fields(Payee::Uid(Uid::new(12)))).unwrap();
+        let good = SpoolRecord { seq: Seq::new(5), body: Body::Settle(record) }.to_bytes();
+        assert_eq!(good[4], 2);
+        // A speed step under version 1 (or none under version 2) is not this record's spelling.
+        assert_eq!(SpoolRecord::from_bytes(&respelled(good, 4, 1)), Err(RecordError::Reserved));
+        let plain = SettlementRecord::new(SettlementFields { speed: None, ..fields(Payee::House) });
+        let plain = SpoolRecord { seq: Seq::new(5), body: Body::Settle(plain.unwrap()) }.to_bytes();
+        assert_eq!(SpoolRecord::from_bytes(&respelled(plain, 4, 2)), Err(RecordError::Reserved));
+        assert_eq!(
+            SpoolRecord::from_bytes(&respelled(good, 4, 3)),
+            Err(RecordError::Version { found: 3 })
+        );
     }
 
     #[test]
