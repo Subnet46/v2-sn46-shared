@@ -260,6 +260,16 @@ pub struct State {
     pub hotkey: Option<Hotkey>,
     pub revocation_version: u64,
     pub groups: Vec<GroupRow>,
+    /// The proxy reads snapshots whose rate cards say `basis: "reference"` (ADR 0027). One that
+    /// does not refuses such a snapshot and routers detach it, so control loads a reference card
+    /// only once every live proxy says it reads one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reads_reference: bool,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if signature")]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl State {
@@ -367,9 +377,10 @@ impl Completion {
             _ => return Err(RecordError::Payee),
         };
         let paid = slot.is_some();
-        let owed = if paid { rate.owed(self.provider, speed, tokens) } else { Owed::ZERO };
+        let owed = if paid { rate.owed(self.provider, speed, tokens, 0) } else { Owed::ZERO };
         debug_assert!(tokens.completion() <= u64::from(self.limit_tokens));
         SettlementRecord::new(SettlementFields {
+            expected_cached: 0,
             request: self.request,
             caller: Caller { customer: self.billing.customer, key: KeyId::new(0) },
             held: Charge::ZERO,

@@ -175,7 +175,7 @@ fn a_lost_settlement_is_rebuilt_from_a_completion_page() {
     let record = liar.recovered(Some(hotkey), &card, fast, UnixMillis::new(9)).unwrap();
     let bound = u64::from(sent.envelope.billing.prompt_bound);
     let ceiling = Tokens::uncached(bound, u64::from(sent.envelope.limit_tokens));
-    assert_eq!(record.fields().owed, card.owed(Provider::Surplus, fast, ceiling));
+    assert_eq!(record.fields().owed, card.owed(Provider::Surplus, fast, ceiling, 0));
 }
 
 #[test]

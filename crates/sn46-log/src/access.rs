@@ -66,6 +66,9 @@ pub struct Access {
     // v2
     pub slot: Option<SlotId>,
     pub cached: Option<u64>,
+    /// The router's expected cached tokens a reference card paid on (ADR 0027); with `cached`, the
+    /// per-miner ratio that shows how often history the router counted as warm was cold.
+    pub expected_cached: Option<u64>,
     pub charged: Option<Charge>,
     pub owed: Option<Owed>,
     /// `provider` or `ours`.
@@ -193,6 +196,8 @@ impl Access {
         self.build.write(out);
         out.push_str(" hedge=");
         out.push_str(self.hedge.word());
-        debug_assert!(out.contains(" hedge="), "the v2 fields end with the hedge");
+        out.push_str(" exp_cached=");
+        Opt(self.expected_cached).write(out);
+        debug_assert!(out.contains(" exp_cached="), "the v2 fields end with the expected cache");
     }
 }

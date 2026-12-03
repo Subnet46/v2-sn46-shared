@@ -90,6 +90,7 @@ fn state_checks_its_groups() {
         closed_until_ms: 0,
     };
     let state = State {
+        reads_reference: false,
         boot_id: 7,
         image_version: "0.1.0".into(),
         hotkey: None,
@@ -180,6 +181,7 @@ fn a_state_with_too_many_groups_is_refused_before_the_duplicate_scan() {
         })
         .collect();
     let state = State {
+        reads_reference: false,
         boot_id: 1,
         image_version: "v".into(),
         hotkey: None,
@@ -187,4 +189,17 @@ fn a_state_with_too_many_groups_is_refused_before_the_duplicate_scan() {
         groups,
     };
     assert!(state.to_body().is_err(), "{} groups is one too many", GROUPS_MAX + 1);
+}
+
+/// A proxy that reads reference cards says so; an older one's state, without the field, reads
+/// as one that does not (ADR 0027).
+#[test]
+fn a_proxy_that_reads_reference_cards_says_so_and_silence_means_it_does_not() {
+    let old =
+        br#"{"boot_id":1,"image_version":"t","hotkey":null,"revocation_version":0,"groups":[]}"#;
+    let state = State::from_body(old).unwrap();
+    assert!(!state.reads_reference);
+    let new = State { reads_reference: true, ..state };
+    let body = new.to_body().unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("\"reads_reference\":true"));
 }

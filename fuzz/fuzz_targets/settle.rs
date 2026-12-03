@@ -19,8 +19,10 @@ struct Input {
     payout: [u64; 3],
     held: u64,
     outcome: u8,
-    /// A cost-plus card, with `payout` as the provider's cost; else a posted one.
-    cost_plus: bool,
+    /// 0: posted; 1: cost-plus, with `payout` as the provider's cost; 2: reference, with
+    /// `payout` as the rate.
+    form: u8,
+    expected_cached: u64,
     speed: u8,
     promo: bool,
 }
@@ -37,10 +39,11 @@ fuzz_target!(|input: Input| {
         return;
     };
     let (version, model) = (RateVersion::new(1), Model::DeepSeekV41Flash);
-    let card = if input.cost_plus {
-        RateCard::cost_plus(version, model, price, &[(Provider::DeepInfra, payout)])
-    } else {
-        RateCard::new(version, model, price, payout)
+    let costs = [(Provider::DeepInfra, payout)];
+    let card = match input.form % 3 {
+        0 => RateCard::new(version, model, price, payout),
+        1 => RateCard::cost_plus(version, model, price, &costs),
+        _ => RateCard::reference(version, model, price, payout, &costs),
     };
     let Ok(card) = card else {
         return;
@@ -75,6 +78,7 @@ fuzz_target!(|input: Input| {
         tokens_per_sec: 0,
         hedge: sn46_types::record::HedgeRole::None,
         speed,
+        expected_cached: input.expected_cached,
     };
     let settled = Settlement::new(hold, facts, served).compute();
     assert!(settled.charged.units() <= held.units());
@@ -91,9 +95,17 @@ fuzz_target!(|input: Input| {
             assert_eq!(settled.charged.units().get(), 0)
         }
         // Funding never changes what a miner is owed: free credit is on us.
-        _ => assert_eq!(settled.owed, card.owed(Provider::DeepInfra, speed, tokens)),
+        _ => assert_eq!(
+            settled.owed,
+            card.owed(Provider::DeepInfra, speed, tokens, input.expected_cached)
+        ),
     }
-    if input.cost_plus && settled.owed.units().get() != 0 {
+    if input.form % 3 == 2 {
+        // Never above 95% of what the tokens are priced to the customer, whatever was charged.
+        let priced = u128::from(price.priced(tokens).units().get());
+        assert!(u128::from(settled.owed.units().get()) * 100 <= priced * 95);
+    }
+    if input.form % 3 == 1 && settled.owed.units().get() != 0 {
         // Cost plus at least 10%, rounded down once (or saturated).
         let cost = u128::from(payout.priced(tokens).units().get());
         let owed = u128::from(settled.owed.units().get());

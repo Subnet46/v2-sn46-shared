@@ -405,13 +405,17 @@ impl Snapshot {
         Ok(())
     }
 
-    /// A cost-plus card's costs are exactly the entry's `provider_costs`; and the model's newest
+    /// A cost-plus or reference card's costs are exactly the entry's `provider_costs`; and the
+    /// model's newest
     /// card, the one new requests are admitted under, names every provider the whitelist carries
     /// for its model, so a miner is not routed to a provider it cannot be priced for. Older cards
     /// stay as they were stored, for requests in flight and recovery: a provider whitelisted after
     /// them is paid at their dearest cost (`RateCard::owed`). A posted card is not checked here.
     fn cost_plus_holds(&self, at: usize, entry: &RateEntry) -> bool {
-        let Payout::CostPlus(costs) = entry.card.payout() else { return true };
+        let costs = match entry.card.payout() {
+            Payout::CostPlus(costs) | Payout::Reference { costs, .. } => costs,
+            Payout::Posted(_) => return true,
+        };
         let same = ProviderCosts::new(&entry.provider_costs).as_ref() == Ok(costs);
         let model = entry.card.model();
         // Sorted by (model, version): the newest of a model is the last of its run.
@@ -563,31 +567,51 @@ mod wire {
     /// A rate card as every snapshot reader since launch reads it. A cost-plus card is written
     /// with a zero `payout` (a posted card never has one) and its costs are `provider_costs`, so
     /// a proxy built before cost-plus still reads the snapshot byte for byte.
+    ///
+    /// A reference card (ADR 0027) carries its rate as `payout` and says so in `basis`, which no
+    /// other card writes: a posted card's `provider_costs` may be non-empty too, so the shape alone
+    /// cannot tell them apart. A reader built before `basis` refuses a snapshot that has one (the
+    /// spelling is checked), so every reader ships before control publishes a reference card.
     #[derive(Serialize, Deserialize)]
     struct Card {
         version: RateVersion,
         model: Model,
         price: Rate<CustomerSide>,
         payout: Rate<MinerSide>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis: Option<Basis>,
+    }
+
+    /// How a card's `payout` is read when it is not a posted rate.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Basis {
+        Reference,
     }
 
     fn card_doc(card: &RateCard) -> Card {
-        let payout = match card.payout() {
-            Payout::Posted(rate) => *rate,
-            Payout::CostPlus(_) => Rate::ZERO,
+        let (payout, basis) = match card.payout() {
+            Payout::Posted(rate) => (*rate, None),
+            Payout::CostPlus(_) => (Rate::ZERO, None),
+            Payout::Reference { rate, .. } => (*rate, Some(Basis::Reference)),
         };
         debug_assert!(matches!(card.payout(), Payout::CostPlus(_)) == payout.is_zero());
-        Card { version: card.version(), model: card.model(), price: *card.price(), payout }
+        let (version, model, price) = (card.version(), card.model(), *card.price());
+        Card { version, model, price, payout, basis }
     }
 
     fn card_from(
         card: Card,
         costs: &[(Provider, Rate<MinerSide>)],
     ) -> Result<RateCard, SnapshotError> {
-        let built = if card.payout.is_zero() {
-            RateCard::cost_plus(card.version, card.model, card.price, costs)
-        } else {
-            RateCard::new(card.version, card.model, card.price, card.payout)
+        let built = match card.basis {
+            Some(Basis::Reference) => {
+                RateCard::reference(card.version, card.model, card.price, card.payout, costs)
+            }
+            None if card.payout.is_zero() => {
+                RateCard::cost_plus(card.version, card.model, card.price, costs)
+            }
+            None => RateCard::new(card.version, card.model, card.price, card.payout),
         };
         built.map_err(|_| SnapshotError::Rates)
     }
@@ -900,6 +924,38 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains(r#""payout":{"prompt":0,"cached":0,"completion":0}}"#), "{text}");
         assert!(matches!(s.rates()[0].card.payout(), Payout::CostPlus(_)));
+    }
+
+    #[test]
+    fn a_reference_card_says_so_and_a_posted_card_with_costs_stays_posted() {
+        let cost = Rate::new(PerToken { prompt: 1, cached: 1, completion: 5 }).unwrap();
+        let price = Rate::new(PerToken { prompt: 30, cached: 6, completion: 120 }).unwrap();
+        let rate = Rate::new(PerToken { prompt: 15, cached: 5, completion: 70 }).unwrap();
+        let (v, m) = (RateVersion::new(3), Model::DeepSeekV41Flash);
+        let mut p = parts();
+        let card = RateCard::reference(v, m, price, rate, &[(Provider::Surplus, cost)]).unwrap();
+        p.rates = vec![RateEntry { card, provider_costs: vec![(Provider::Surplus, cost)] }];
+        let s = Snapshot::new(p).unwrap();
+        let bytes = s.to_bytes();
+        assert_eq!(Snapshot::parse(&bytes), Ok(s.clone()));
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(r#""basis":"reference""#), "{text}");
+        assert!(matches!(s.rates()[0].card.payout(), Payout::Reference { .. }));
+        // A posted card stored with provider costs (the launch card) is still posted, spelled as
+        // before: no `basis`.
+        let mut p = parts();
+        let posted = RateCard::new(v, m, price, rate).unwrap();
+        p.rates = vec![RateEntry { card: posted, provider_costs: vec![(Provider::Surplus, cost)] }];
+        let s = Snapshot::new(p).unwrap();
+        let text = String::from_utf8(s.to_bytes()).unwrap();
+        assert!(!text.contains("basis"), "{text}");
+        assert!(matches!(s.rates()[0].card.payout(), Payout::Posted(_)));
+        // A reference card that misses a whitelisted provider's cost is refused, as cost-plus is.
+        let mut p = parts();
+        let short = RateCard::reference(v, m, price, rate, &[(Provider::DeepInfra, cost)]).unwrap();
+        p.rates =
+            vec![RateEntry { card: short, provider_costs: vec![(Provider::DeepInfra, cost)] }];
+        assert_eq!(Snapshot::new(p), Err(SnapshotError::Rates));
     }
 
     #[test]
