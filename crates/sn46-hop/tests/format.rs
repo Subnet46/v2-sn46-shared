@@ -3,8 +3,8 @@
 
 use sn46_hop::format::{
     Completion, CompletionStatus, CompletionsPage, CompletionsQuery, EnvelopeWord, FIRST,
-    FormatError, GroupNow, GroupRow, HopComment, HopUsage, Meta, QUERY_LEN, Refused, State,
-    hop_comment,
+    FormatError, GroupNow, GroupRow, HopComment, HopUsage, Meta, QUERY_LEN, RUNWAY_FRESH_MS,
+    Refused, State, hop_comment,
 };
 use sn46_log::trace::ProxyTimings;
 use sn46_types::ids::{
@@ -81,6 +81,8 @@ fn refusals_round_trip_with_their_status() {
 #[test]
 fn state_checks_its_groups() {
     let row = GroupRow {
+        runway_at_ms: None,
+        runway_secs: None,
         id: 1,
         provider: Provider::Surplus,
         keys: 2,
@@ -171,6 +173,8 @@ fn a_state_with_too_many_groups_is_refused_before_the_duplicate_scan() {
     use sn46_types::ids::Provider;
     let groups = (0..=GROUPS_MAX)
         .map(|i| GroupRow {
+            runway_at_ms: None,
+            runway_secs: None,
             id: u16::try_from(i).unwrap(),
             provider: Provider::Surplus,
             keys: 1,
@@ -189,6 +193,33 @@ fn a_state_with_too_many_groups_is_refused_before_the_duplicate_scan() {
         groups,
     };
     assert!(state.to_body().is_err(), "{} groups is one too many", GROUPS_MAX + 1);
+}
+
+#[test]
+fn a_runway_is_written_only_when_known_and_goes_stale_after_six_minutes() {
+    let mut row = GroupRow {
+        id: 1,
+        provider: Provider::Surplus,
+        keys: 2,
+        keys_dead: 0,
+        capacity: 8,
+        in_flight: 1,
+        closed_until_ms: 0,
+        runway_secs: None,
+        runway_at_ms: None,
+    };
+    // A proxy without a balance endpoint spells its rows as before: a router built before reads it.
+    let text = serde_json::to_string(&row).unwrap();
+    assert!(!text.contains("runway"), "{text}");
+    assert_eq!(serde_json::from_str::<GroupRow>(&text).unwrap(), row);
+    row.runway_secs = Some(900);
+    row.runway_at_ms = Some(1_000_000);
+    let back: GroupRow = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+    assert_eq!(back, row);
+    assert_eq!(row.fresh_runway(1_000_000 + RUNWAY_FRESH_MS), Some(900));
+    assert_eq!(row.fresh_runway(1_000_001 + RUNWAY_FRESH_MS), None, "stale is unknown");
+    row.runway_at_ms = None;
+    assert_eq!(row.fresh_runway(1_000_000), None, "a runway without a time is unknown");
 }
 
 /// A proxy that reads reference cards says so; an older one's state, without the field, reads

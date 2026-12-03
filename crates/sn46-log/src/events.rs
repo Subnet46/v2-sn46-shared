@@ -490,6 +490,17 @@ events! {
         RevocationApplied {
             version: u64, keys: u32,
         } => Info, "revocation list applied", Class::Ignore, 1;
+        /// A key's account has under 30 minutes of credit left at its recent spend (ADR 0027,
+        /// balance awareness). At 10 minutes the proxy stops choosing it and routers stop sending
+        /// its group new work. The miner tops it up.
+        RunwayLow {
+            provider: Provider, group: u16, runway_secs: u32,
+        } => Warn, "key account runway low", routine(300), 5;
+        /// A provider's balance endpoint did not answer usably; the key's runway is unknown until
+        /// it does, and the key is treated as it was before balance awareness.
+        BalanceUnread {
+            provider: Provider, group: u16, status: u16,
+        } => Warn, "key balance unread", routine(600), 5;
         /// A key was closed for a while after a refusal.
         KeyClosed {
             provider: Provider, group: u16, status: u16, for_secs: u32,

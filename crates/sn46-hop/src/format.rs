@@ -248,6 +248,34 @@ pub struct GroupRow {
     pub in_flight: u32,
     /// 0 when open.
     pub closed_until_ms: u64,
+    /// Seconds of credit left on the group's funded accounts at their recent spend, when the
+    /// provider has a balance endpoint the proxy could read (ADR 0027); absent otherwise.
+    /// Written only when known, so routers built before it read a proxy that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runway_secs: Option<u32>,
+    /// When that runway was read, unix millis. A runway older than `RUNWAY_FRESH_MS` is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runway_at_ms: Option<u64>,
+}
+
+/// How long a reported runway stays true: the proxy reads balances every two minutes, so three
+/// missed reads make it unknown.
+pub const RUNWAY_FRESH_MS: u64 = 6 * 60 * 1_000;
+
+/// Below this many seconds of runway a group takes no work: the proxy skips its keys and routers
+/// leave it out (ADR 0008 amendment, Niki 3 Dec).
+pub const RUNWAY_CLOSE_SECS: u32 = 10 * 60;
+
+/// Below this many seconds the proxy logs `RunwayLow` and the miner page warns.
+pub const RUNWAY_WARN_SECS: u32 = 30 * 60;
+
+impl GroupRow {
+    /// The runway, if one was read within `RUNWAY_FRESH_MS` of `now_ms`.
+    pub fn fresh_runway(&self, now_ms: u64) -> Option<u32> {
+        let at = self.runway_at_ms?;
+        let fresh = now_ms.saturating_sub(at) <= RUNWAY_FRESH_MS;
+        fresh.then_some(self.runway_secs?)
+    }
 }
 
 /// `GET /v1/state`: the proxy's groups and who it is. Also its heartbeat (L2).

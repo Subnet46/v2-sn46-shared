@@ -59,6 +59,18 @@ field = "event=RevocationApplied"
 class = "ignore"
 
 [[rule]]
+starts = "key account runway low"
+field = "event=RunwayLow"
+class = "routine"
+floor = 300
+
+[[rule]]
+starts = "key balance unread"
+field = "event=BalanceUnread"
+class = "routine"
+floor = 600
+
+[[rule]]
 starts = "provider key closed"
 field = "event=KeyClosed"
 class = "routine"
