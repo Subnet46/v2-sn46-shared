@@ -63,6 +63,39 @@ pub struct ChatView<'a> {
     pub prompt_cache_key: Option<&'a RawValue>,
     #[serde(borrow)]
     pub messages: Vec<MessageView<'a>>,
+    /// Shape-changing features a provider may refuse (ADR 0028, decision 17): read raw, only
+    /// whether they are set.
+    #[serde(borrow, default)]
+    pub functions: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub function_call: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub logprobs: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub top_logprobs: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub response_format: Option<&'a RawValue>,
+}
+
+/// Whether a raw member is set to something: absent, `null` and `false` are not.
+fn set(raw: Option<&RawValue>) -> bool {
+    raw.is_some_and(|r| !matches!(r.get().trim(), "null" | "false"))
+}
+
+impl ChatView<'_> {
+    /// The features this request uses that a whitelist row may lack.
+    pub fn uses(&self) -> crate::snapshot::Lacks {
+        let text_format = self.response_format.is_some_and(|r| {
+            let compact: String = r.get().chars().filter(|c| !c.is_whitespace()).collect();
+            compact == r#"{"type":"text"}"#
+        });
+        crate::snapshot::Lacks {
+            images: self.messages.iter().any(|m| m.has_part(&IMAGE_PARTS)),
+            functions: set(self.functions) || set(self.function_call),
+            logprobs: set(self.logprobs) || set(self.top_logprobs),
+            response_format: set(self.response_format) && !text_format,
+        }
+    }
 }
 
 /// One content part's `type`, the rest skipped.
@@ -74,6 +107,8 @@ struct PartKind<'a> {
 
 /// Part types that carry video, in the spellings providers document.
 const VIDEO_PARTS: [&str; 3] = ["video", "video_url", "input_video"];
+/// Part types that carry an image.
+const IMAGE_PARTS: [&str; 3] = ["image_url", "image", "input_image"];
 
 #[derive(Debug, Deserialize)]
 pub struct MessageView<'a> {
@@ -85,17 +120,38 @@ pub struct MessageView<'a> {
 }
 
 impl MessageView<'_> {
-    /// Whether the content is a parts array holding a video part. A string content, or parts that
-    /// do not read as objects with a `type`, carry no video.
     fn has_video(&self) -> bool {
+        self.has_part(&VIDEO_PARTS)
+    }
+
+    /// Whether the content is a parts array holding a part of one of `kinds`. A string content
+    /// holds none. Each part is read on its own: one that is not an object with a string `type`
+    /// is skipped, never a reason to miss the image or video beside it (Codex, 5 Dec).
+    fn has_part(&self, kinds: &[&str]) -> bool {
         let Some(raw) = self.content else { return false };
         if !raw.get().trim_start().starts_with('[') {
             return false;
         }
-        let parts: Vec<PartKind<'_>> = serde_json::from_str(raw.get()).unwrap_or_default();
+        let parts: Vec<&RawValue> = serde_json::from_str(raw.get()).unwrap_or_default();
         debug_assert!(parts.len() <= raw.get().len(), "every part takes at least a byte");
-        parts.iter().any(|p| p.kind.as_deref().is_some_and(|k| VIDEO_PARTS.contains(&k)))
+        parts.iter().any(|part| match serde_json::from_str::<PartKind<'_>>(part.get()) {
+            Ok(p) => p.kind.as_deref().is_some_and(|k| kinds.contains(&k)),
+            // A part whose type cannot be read (a repeated `type`, which a provider reads last
+            // wins) holds a kind it names anywhere as a string (Codex, 5 Dec).
+            Err(_) => kinds.iter().any(|k| names(part.get(), k)),
+        })
     }
+}
+
+/// Whether `json` has `"word"` in it: the word as a whole JSON string.
+fn names(json: &str, word: &str) -> bool {
+    debug_assert!(!word.is_empty() && !word.contains('"'));
+    let bytes = json.as_bytes();
+    json.match_indices(word).any(|(at, _)| {
+        let before = at.checked_sub(1).and_then(|i| bytes.get(i));
+        let after = at.checked_add(word.len()).and_then(|i| bytes.get(i));
+        before == Some(&b'"') && after == Some(&b'"')
+    })
 }
 
 /// Deepest nesting accepted anywhere in a body. Real chat requests stay under 10.
@@ -259,6 +315,7 @@ pub struct Admitted {
     stream: bool,
     limit: OutputLimit,
     affinity: AffinityKey,
+    uses: crate::snapshot::Lacks,
     body: Bytes,
 }
 
@@ -298,7 +355,9 @@ impl Admitted {
         );
         debug_assert!(!view.messages.is_empty());
         let affinity = affinity_of(caller.customer, model, &view);
-        Ok(Self { id, caller, model, stream: view.stream, limit, affinity, body })
+        let uses = view.uses();
+        debug_assert!(!uses.images || view.messages.iter().any(|m| m.content.is_some()));
+        Ok(Self { id, caller, model, stream: view.stream, limit, affinity, uses, body })
     }
 
     pub const fn id(&self) -> RequestId {
@@ -318,6 +377,10 @@ impl Admitted {
     }
     pub const fn affinity(&self) -> AffinityKey {
         self.affinity
+    }
+    /// The features this request uses that a whitelist row may lack: routing skips such rows.
+    pub const fn uses(&self) -> crate::snapshot::Lacks {
+        self.uses
     }
     /// The body exactly as the customer sent it. A clone is a reference-count bump.
     pub fn body(&self) -> &Bytes {
@@ -397,6 +460,7 @@ impl HoldBound {
 mod tests {
     use super::*;
     use crate::ids::RateVersion;
+    use crate::snapshot::Lacks;
     use crate::units::PerToken;
     use crate::units::Rate;
 
@@ -568,5 +632,45 @@ mod tests {
         assert!(parse(with(image)).is_ok());
         assert!(parse(with(r#""a string part""#)).is_ok(), "a part that is no object passes on");
         assert!(parse(with(r#"{"no_type":1}"#)).is_ok());
+    }
+
+    #[test]
+    fn a_request_says_which_features_a_row_may_lack() {
+        let with = |extra: &str, content: &str| {
+            parse(format!(
+                r#"{{"model":"{M}",{extra}"messages":[{{"role":"user","content":{content}}}]}}"#
+            ))
+            .unwrap()
+            .uses()
+        };
+        assert_eq!(with("", r#""hi""#), Lacks::NONE);
+        let image = r#"[{"type":"image_url","image_url":{"url":"data:,"}}]"#;
+        assert_eq!(with("", image), Lacks { images: true, ..Lacks::NONE });
+        let f = r#""functions":[{"name":"f"}],"#;
+        assert_eq!(with(f, r#""hi""#), Lacks { functions: true, ..Lacks::NONE });
+        assert_eq!(with(r#""logprobs":true,"#, r#""hi""#).logprobs, true);
+        assert_eq!(with(r#""logprobs":false,"functions":null,"#, r#""hi""#), Lacks::NONE);
+        let json = r#""response_format":{"type":"json_object"},"#;
+        assert!(with(json, r#""hi""#).response_format);
+        let text = r#""response_format":{ "type": "text" },"#;
+        assert!(!with(text, r#""hi""#).response_format, "plain text is no format at all");
+        assert!(Lacks { images: true, ..Lacks::NONE }.refuses(with("", image)));
+        assert!(!Lacks { functions: true, ..Lacks::NONE }.refuses(with("", image)));
+        // A part that does not read as a typed object never hides the image beside it.
+        let mixed = r#"["odd",{"type":7},{"type":"image_url","image_url":{"url":"data:,"}}]"#;
+        assert!(with("", mixed).images);
+        let video = format!(
+            r#"{{"model":"{M}","messages":[{{"role":"user","content":
+            [{{"type":7}},{{"type":"video_url","video_url":{{"url":"x"}}}}]}}]}}"#
+        );
+        assert_eq!(parse(video).err(), Some(RequestError::VideoUnsupported));
+        // A repeated `type` is read as a provider reading the last one would.
+        let twice = r#"[{"type":"text","type":"image_url","image_url":{"url":"data:,"}}]"#;
+        assert!(with("", twice).images);
+        let video = format!(
+            r#"{{"model":"{M}","messages":[{{"role":"user","content":
+            [{{"type":"video_url","type":"video_url","video_url":{{"url":"x"}}}}]}}]}}"#
+        );
+        assert_eq!(parse(video).err(), Some(RequestError::VideoUnsupported));
     }
 }

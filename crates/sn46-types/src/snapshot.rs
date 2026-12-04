@@ -215,6 +215,16 @@ pub struct Lacks {
     pub response_format: bool,
 }
 
+crate::static_check!(
+    !Lacks::NONE.refuses(Lacks {
+        images: true,
+        functions: true,
+        logprobs: true,
+        response_format: true
+    }),
+    "a row that lacks nothing refuses nothing"
+);
+
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if signature")]
 fn is_false(b: &bool) -> bool {
     !*b
@@ -225,6 +235,14 @@ impl Lacks {
         Self { images: false, functions: false, logprobs: false, response_format: false };
     pub fn is_none(&self) -> bool {
         *self == Self::NONE
+    }
+
+    /// Whether a row lacking `self` refuses a request that uses `uses`.
+    pub const fn refuses(self, uses: Self) -> bool {
+        (self.images && uses.images)
+            || (self.functions && uses.functions)
+            || (self.logprobs && uses.logprobs)
+            || (self.response_format && uses.response_format)
     }
 }
 

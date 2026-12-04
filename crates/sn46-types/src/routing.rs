@@ -66,6 +66,11 @@ pub struct SlotView {
     /// The largest request body its provider accepts (the whitelist row, O13): a larger body
     /// skips it before any attempt.
     pub body_limit_bytes: u32,
+    /// The provider's context window for the slot's model (the whitelist row, else the model's
+    /// own): a request whose prompt bound plus output limit is larger skips it (ADR 0028).
+    pub context_tokens: u32,
+    /// Request features the provider refuses for the model: a request using one skips it.
+    pub lacks: crate::snapshot::Lacks,
 }
 
 /// A speed factor in the coarse steps the control plane publishes (R2, P0 §7).
