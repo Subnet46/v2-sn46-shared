@@ -25,7 +25,8 @@ pub const POLICY_IMAGES_MAX: usize = 64;
 pub const WHITELIST_MAX: usize = 256;
 pub const EXCLUDED_MAX: usize = 16_384;
 pub const RATE_CARDS_MAX: usize = 64;
-pub const SPEED_MAX: usize = 16_384;
+/// One factor per miner and provider: since 4 Dec a measured 1.0 is published too (control).
+pub const SPEED_MAX: usize = PROXIES_MAX * crate::ids::PROVIDERS_REAL;
 pub const ENDPOINT_BYTES_MAX: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -292,7 +293,18 @@ impl Snapshot {
         };
         snapshot.check()?;
         debug_assert_eq!(snapshot.check_order(), Ok(()), "sorted by construction");
-        Ok(snapshot)
+        snapshot.within_bytes()
+    }
+
+    /// Refused here what every reader would refuse: a snapshot over [`SNAPSHOT_BYTES_MAX`].
+    /// The lists' own limits do not add up to under it.
+    fn within_bytes(self) -> Result<Self, SnapshotError> {
+        let bytes = self.to_bytes().len();
+        debug_assert!(bytes > 0, "a checked snapshot always serialises");
+        if bytes > SNAPSHOT_BYTES_MAX {
+            return Err(SnapshotError::TooLarge);
+        }
+        Ok(self)
     }
 
     pub const fn version(&self) -> u64 {
@@ -336,7 +348,7 @@ impl Snapshot {
         self.releases = releases;
         self.check()?;
         debug_assert!(strictly_sorted(&self.releases, |r| r.record.sort_key()));
-        Ok(self)
+        self.within_bytes()
     }
     pub fn policy(&self, id: PolicyId) -> Option<&Policy> {
         debug_assert!(strictly_sorted(&self.policies, |p| p.id), "search needs order");
@@ -889,6 +901,48 @@ mod tests {
                 signature: [6; 64],
             },
         }
+    }
+
+    #[test]
+    fn a_full_fleet_measured_on_every_provider_fits_one_snapshot_and_more_is_refused_when_built() {
+        let mut p = parts();
+        let key = |i: usize| {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
+            Hotkey::from_public_key(k)
+        };
+        let long =
+            |i: usize| format!("https://{i:04}{}.ex:8443", "m".repeat(ENDPOINT_BYTES_MAX - 21));
+        p.proxies = (0..PROXIES_MAX)
+            .map(|i| ProxyEntry::Miner {
+                hotkey: key(i),
+                uid: Uid::new(u16::try_from(i).unwrap()),
+                coldkey: Coldkey::from_public_key([3; 32]),
+                endpoint: Endpoint::new(&long(i)).unwrap(),
+                policy: PolicyId::new(1),
+            })
+            .collect();
+        p.excluded.clear();
+        p.speed = (0..PROXIES_MAX)
+            .flat_map(|i| {
+                Provider::ALL.map(|provider| SpeedFactor {
+                    hotkey: key(i),
+                    provider,
+                    step: SpeedStep::OneAndQuarter,
+                })
+            })
+            .collect();
+        assert_eq!(p.speed.len(), SPEED_MAX);
+        let bytes = Snapshot::new(p.clone()).unwrap().to_bytes();
+        assert!(bytes.len() <= SNAPSHOT_BYTES_MAX, "{} bytes", bytes.len());
+        // Half the exclusions on top: over the bytes limit, refused when built, as when read.
+        p.excluded = (0..EXCLUDED_MAX / 2)
+            .map(|i| Exclusion {
+                proxy: ProxyKey::Miner(key(i % PROXIES_MAX)),
+                provider: Provider::ALL[i / PROXIES_MAX],
+            })
+            .collect();
+        assert_eq!(Snapshot::new(p), Err(SnapshotError::TooLarge));
     }
 
     #[test]
