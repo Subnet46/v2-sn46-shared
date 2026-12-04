@@ -212,7 +212,7 @@ fn refused(r: Refused) -> Answer {
 
 pub fn good_meta(tokens: u32) -> Meta {
     Meta {
-        usage: Some(HopUsage { prompt: 12, cached: 0, output: u64::from(tokens) }),
+        usage: Some(HopUsage { prompt: 12, cached: 0, output: u64::from(tokens), reasoning: 0 }),
         raw_model: Some("deepseek-ai/DeepSeek-V4.1-Flash".into()),
         complete: true,
         finish: Some("stop".into()),

@@ -168,7 +168,7 @@ fn a_lost_settlement_is_rebuilt_from_a_completion_page() {
     // Whatever the proxy reports, a lost attempt is paid at most for the envelope's prompt bound
     // and output limit.
     let liar = Completion {
-        usage: Some(HopUsage { prompt: u64::MAX, cached: 0, output: u64::MAX }),
+        usage: Some(HopUsage { prompt: u64::MAX, cached: 0, output: u64::MAX, reasoning: 0 }),
         own_output: u64::MAX,
         ..entry.clone()
     };
