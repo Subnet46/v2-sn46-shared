@@ -37,6 +37,11 @@ events! {
         TableSwapped {
             what: &'static str, version: u64, entries: u32,
         } => Info, "table swapped", Class::Ignore, 5;
+        /// A proxy's slot did not fit the table (`SLOTS_MAX`, or a duplicate id): it takes no
+        /// traffic until the table has room.
+        SlotRefused {
+            slot: SlotId, provider: Provider,
+        } => Error, "slot refused by the table", routine(1), 5;
         /// A setting changed while running.
         ConfigChanged {
             key: &'static str, config_hash: u64,
