@@ -420,13 +420,13 @@ fn an_impossible_output_limit_never_reaches_the_acceptor() {
     // `Envelope::from_bytes` refuses such a record, and the acceptor only takes decoded ones
     // (`accept_arrival`); its own check is the debug assertion of the pair. The wire bytes are
     // built by hand: `to_bytes` on an impossible envelope fails its own pair check.
-    for limit_tokens in [0, 65_537, u32::MAX] {
+    for limit_tokens in [0, 131_073, u32::MAX] {
         let mut bytes = envelope(1, 1, NOW + 30).to_bytes();
         bytes[8..12].copy_from_slice(&limit_tokens.to_be_bytes());
         assert_eq!(Envelope::from_bytes(&bytes), Err(EnvelopeError::Malformed));
     }
     let mut a = acceptor(1);
-    let e = Envelope { limit_tokens: 65_536, ..envelope(1, 1, NOW + 30) };
+    let e = Envelope { limit_tokens: 131_072, ..envelope(1, 1, NOW + 30) };
     assert_eq!(a.accept(good(&e), at(NOW)), Ok(()));
 }
 

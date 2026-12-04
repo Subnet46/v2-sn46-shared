@@ -472,6 +472,7 @@ fn proxy_sort_key(p: &ProxyEntry) -> (u8, u16, Endpoint) {
 fn whitelist_key(w: &WhitelistRow) -> (u8, u8, u8) {
     let mode = match w.mode {
         ServingMode::ThinkingOff => 1,
+        ServingMode::ThinkingOn => 2,
     };
     (w.provider.code(), w.model.code(), mode)
 }

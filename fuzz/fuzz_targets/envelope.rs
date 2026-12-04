@@ -29,9 +29,10 @@ fuzz_target!(|data: [u8; ENVELOPE_LEN]| {
     // Then exactly three things can still refuse it: a zero attempt, a zero slot, an impossible
     // output limit.
     let limit = u32::from_be_bytes([patched[8], patched[9], patched[10], patched[11]]);
-    let limit_ok = (1..=65_536).contains(&limit);
+    let max = sn46_types::request::OutputLimit::MAX;
+    let limit_ok = (1..=max).contains(&limit);
     assert_eq!(accepted, patched[3] != 0 && (patched[4], patched[5]) != (0, 0) && limit_ok);
     // And with a possible limit patched in as well, only attempt and slot are left.
-    patched[8..12].copy_from_slice(&((limit % 65_536) + 1).to_be_bytes());
+    patched[8..12].copy_from_slice(&((limit % max) + 1).to_be_bytes());
     assert_eq!(check(&patched), patched[3] != 0 && (patched[4], patched[5]) != (0, 0));
 });

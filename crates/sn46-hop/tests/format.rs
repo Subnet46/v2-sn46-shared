@@ -157,8 +157,8 @@ fn a_completions_page_round_trips_and_is_bounded() {
         let page = CompletionsPage { entries: vec![odd], next: None };
         assert_eq!(page.to_body(), Err(FormatError::Range), "{raw:?}");
     }
-    // The output limit is the envelope's: 1 to 65,536.
-    for limit_tokens in [0, 65_537] {
+    // The output limit is the envelope's: 1 to the largest model's, 131,072.
+    for limit_tokens in [0, 131_073] {
         let odd = Completion { limit_tokens, ..entry.clone() };
         let page = CompletionsPage { entries: vec![odd], next: None };
         assert_eq!(page.to_body(), Err(FormatError::Range));

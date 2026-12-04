@@ -120,6 +120,7 @@ impl Failure {
             Self::Request(RequestError::LimitOutOfRange) => "request_limit_out_of_range",
             Self::Request(RequestError::NoMessages) => "request_no_messages",
             Self::Request(RequestError::TooLarge) => "request_too_large",
+            Self::Request(RequestError::VideoUnsupported) => "request_video_unsupported",
             Self::BodyTooLarge => "body_too_large",
             Self::InsufficientCredit { .. } => "insufficient_credit",
             Self::DuplicateRequest => "duplicate_request",
@@ -181,6 +182,9 @@ impl Failure {
                 PublicError::BadRequest(BadRequest::NoMessages)
             }
             Self::Request(RequestError::TooLarge) => PublicError::PayloadTooLarge,
+            Self::Request(RequestError::VideoUnsupported) => {
+                PublicError::BadRequest(BadRequest::VideoUnsupported)
+            }
             Self::BodyTooLarge => PublicError::PayloadTooLarge,
             Self::InsufficientCredit { available: _ } => PublicError::InsufficientCredit,
             Self::DuplicateRequest => PublicError::DuplicateRequest,
@@ -239,6 +243,7 @@ pub enum BadRequest {
     ConflictingLimits,
     LimitOutOfRange,
     NoMessages,
+    VideoUnsupported,
 }
 
 /// The closed list of answers a customer can receive.
@@ -377,6 +382,7 @@ impl PublicError {
                 ("limit_out_of_range", "the output token limit is out of range")
             }
             BadRequest::NoMessages => ("no_messages", "messages must not be empty"),
+            BadRequest::VideoUnsupported => ("video_unsupported", "video input is not supported"),
         };
         face(400, INVALID, Some(code), message)
     }
@@ -768,6 +774,7 @@ mod tests {
                 RequestError::ConflictingLimits,
                 RequestError::LimitOutOfRange,
                 RequestError::NoMessages,
+                RequestError::VideoUnsupported,
             ]
             .map(Failure::Request),
         );

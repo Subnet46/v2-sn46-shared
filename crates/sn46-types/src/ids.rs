@@ -171,6 +171,9 @@ pub enum Provider {
 
 /// The number of real providers.
 pub const PROVIDERS_REAL: usize = 15;
+/// The most providers whitelisted at once for one model (release one: 6). Sizes the tables that
+/// hold one entry per proxy, provider and model.
+pub const PROVIDERS_SERVED_MAX: usize = 8;
 
 impl Provider {
     /// Every real provider. `Fake` is never in it, so nothing that walks the list reaches the fake.
@@ -282,39 +285,152 @@ impl Provider {
 /// Reserved for the dev-only fake provider; no real provider ever takes it.
 pub const FAKE_PROVIDER_CODE: u8 = 255;
 
-/// The models we serve. Decision: one launch model, DeepSeek V4.1 Flash.
+/// The models we serve (ADR 0028): the launch model and the three added on 4 Dec 2026. Declared in
+/// code order: the epoch summary sorts by `Ord`, the snapshot by `code()`, and both must agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Model {
     #[serde(rename = "deepseek-ai/DeepSeek-V4.1-Flash-1017")]
     DeepSeekV41Flash,
+    #[serde(rename = "zai-org/GLM-5.3-Flash")]
+    Glm53Flash,
+    #[serde(rename = "moonshotai/Kimi-K3.1-Pro")]
+    KimiK31Pro,
+    #[serde(rename = "Qwen/Qwen3.8-27B")]
+    Qwen38_27b,
 }
 
 impl Model {
-    pub const ALL: [Self; 1] = [Self::DeepSeekV41Flash];
+    pub const ALL: [Self; 4] =
+        [Self::DeepSeekV41Flash, Self::Glm53Flash, Self::KimiK31Pro, Self::Qwen38_27b];
     /// The id customers see in every response.
     pub const fn public_id(self) -> &'static str {
         match self {
             Self::DeepSeekV41Flash => "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            Self::Glm53Flash => "zai-org/GLM-5.3-Flash",
+            Self::KimiK31Pro => "moonshotai/Kimi-K3.1-Pro",
+            Self::Qwen38_27b => "Qwen/Qwen3.8-27B",
         }
     }
+    /// Other names a customer may use: the v1 relay's for DeepSeek, the providers' spellings for
+    /// the others (their `/models` lists, 4 Dec).
     const fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::DeepSeekV41Flash => {
                 &["deepseek/deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017"]
             }
+            Self::Glm53Flash => &["z-ai/glm-5.3-flash", "glm-5.3-flash"],
+            Self::KimiK31Pro => &["moonshotai/kimi-k3.1-pro", "kimi-k3.1-pro"],
+            Self::Qwen38_27b => &["qwen/qwen3.8-27b", "qwen3.8-27b"],
         }
     }
-    /// The model a customer named, by its public id or an accepted alias (the v1 relay's aliases).
+    /// The model a customer named, by its public id or an accepted alias.
     pub fn from_request(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.public_id() == name || m.aliases().contains(&name))
     }
+    /// Whether a provider's raw model names this model, whatever its spelling: the last path
+    /// segment, case and `_` folded (as `scripts/provider-check.py`). OpenScale answers GLM with
+    /// a date suffix (`glm-5.3-flash-0828`); DeepSeek's checkpoint may carry `-fp8`.
+    pub fn named_by(self, raw: &str) -> bool {
+        debug_assert!(raw.len() <= 4_096, "raw models are bounded by the hop format");
+        let last = raw.rsplit('/').next().unwrap_or(raw).to_ascii_lowercase().replace('_', "-");
+        let dated = |base: &str| {
+            last.strip_prefix(base)
+                .and_then(|r| r.strip_prefix('-'))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        };
+        match self {
+            Self::DeepSeekV41Flash => {
+                last == "deepseek-v4.1-flash-1017" || last == "deepseek-v4.1-flash-1017-fp8"
+            }
+            Self::Glm53Flash => last == "glm-5.3-flash" || dated("glm-5.3-flash"),
+            Self::KimiK31Pro => last == "kimi-k3.1-pro",
+            Self::Qwen38_27b => last == "qwen3.8-27b",
+        }
+    }
+    /// How the model is served (ADR 0028): thinking off for DeepSeek, on for the others (GLM
+    /// always reasons on four of the six providers, probe of 4 Dec). A property of the model,
+    /// never a customer's choice.
+    pub const fn mode(self) -> crate::request::ServingMode {
+        match self {
+            Self::DeepSeekV41Flash => crate::request::ServingMode::ThinkingOff,
+            Self::Glm53Flash | Self::KimiK31Pro | Self::Qwen38_27b => {
+                crate::request::ServingMode::ThinkingOn
+            }
+        }
+    }
+    /// The output limit of a request that names none (reasoning and answer together).
+    pub const fn output_default(self) -> u32 {
+        match self.mode() {
+            crate::request::ServingMode::ThinkingOff => 32_768,
+            crate::request::ServingMode::ThinkingOn => 65_536,
+        }
+    }
+    /// The largest output limit a customer may ask for; above it the request is refused.
+    pub const fn output_max(self) -> u32 {
+        match self.mode() {
+            crate::request::ServingMode::ThinkingOff => 65_536,
+            crate::request::ServingMode::ThinkingOn => 131_072,
+        }
+    }
+    /// The model's own context window in tokens; a provider row may offer less.
+    pub const fn context_tokens(self) -> u32 {
+        match self {
+            Self::DeepSeekV41Flash | Self::Glm53Flash | Self::KimiK31Pro => 1_048_576,
+            Self::Qwen38_27b => 262_144,
+        }
+    }
+
+    /// Prompt tokens per millisecond the model's slowest provider reads before its first token:
+    /// DeepSeek 2 ms per 1,000 tokens until the load phase measures its median (P3); the thinking
+    /// models the slowest prefill of the probe of 4 Dec (Surplus GLM 3.5, RedPill Kimi 3.1,
+    /// Cheaper Inference Qwen 4.2 tokens per ms at 48,000 to 93,000 tokens) with margin.
+    pub const fn prefill_tokens_per_ms(self) -> u64 {
+        match self {
+            Self::DeepSeekV41Flash => 500,
+            Self::Glm53Flash | Self::KimiK31Pro | Self::Qwen38_27b => 2,
+        }
+    }
+
+    /// The time a prompt of `prompt_tokens` may take before its first token, added to every
+    /// first-token wait (the router's hedge and timers, the proxy's read) so a long prompt is not
+    /// cut for being long (ADR 0028).
+    pub const fn prefill_ms(self, prompt_tokens: u64) -> u64 {
+        debug_assert!(self.prefill_tokens_per_ms() > 0);
+        match prompt_tokens.checked_div(self.prefill_tokens_per_ms()) {
+            Some(ms) => ms,
+            None => 0,
+        }
+    }
 }
+
+crate::static_check!(
+    Model::DeepSeekV41Flash.prefill_tokens_per_ms() > 0
+        && Model::Glm53Flash.prefill_tokens_per_ms() > 0
+        && Model::KimiK31Pro.prefill_tokens_per_ms() > 0
+        && Model::Qwen38_27b.prefill_tokens_per_ms() > 0,
+    "every model reads some prompt per millisecond"
+);
+
+/// The default fits under the maximum, the maximum under the global bound and below the context.
+const fn limits_fit(m: Model) -> bool {
+    m.output_max() <= crate::request::OutputLimit::MAX
+        && m.output_default() <= m.output_max()
+        && m.output_max() < m.context_tokens()
+}
+crate::static_check!(limits_fit(Model::DeepSeekV41Flash), "DeepSeek's limits are ordered");
+crate::static_check!(limits_fit(Model::Glm53Flash), "GLM's limits are ordered");
+crate::static_check!(limits_fit(Model::KimiK31Pro), "Kimi's limits are ordered");
+crate::static_check!(limits_fit(Model::Qwen38_27b), "Qwen's limits are ordered");
+crate::static_check!(Model::ALL.len() <= PROVIDERS_SERVED_MAX, "tables count models and providers");
 
 impl Model {
     /// A stable number for binary records. Never reused, never renumbered.
     pub const fn code(self) -> u8 {
         match self {
             Self::DeepSeekV41Flash => 1,
+            Self::Glm53Flash => 2,
+            Self::KimiK31Pro => 3,
+            Self::Qwen38_27b => 4,
         }
     }
     pub fn from_code(code: u8) -> Option<Self> {
@@ -642,5 +758,29 @@ mod tests {
             RequestId::from_random(0xabc).to_string(),
             "req_00000000000000000000000000000abc"
         );
+    }
+
+    #[test]
+    fn each_model_is_named_in_every_providers_spelling_and_no_other() {
+        let named = [
+            (Model::DeepSeekV41Flash, "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+            (Model::DeepSeekV41Flash, "deepseek/deepseek-v4.1-flash-1017"),
+            (Model::DeepSeekV41Flash, "DeepSeek_V4.1_Flash_1017_FP8"),
+            (Model::Glm53Flash, "zai-org/GLM-5.3-Flash"),
+            (Model::Glm53Flash, "z-ai/glm-5.3-flash-0828"),
+            (Model::KimiK31Pro, "moonshotai/Kimi-K3.1-Pro"),
+            (Model::Qwen38_27b, "Qwen/Qwen3.8-27B"),
+        ];
+        for (model, raw) in named {
+            assert!(model.named_by(raw), "{model:?} {raw}");
+            for other in Model::ALL.into_iter().filter(|m| *m != model) {
+                assert!(!other.named_by(raw), "{other:?} took {raw}");
+            }
+        }
+        for raw in
+            ["DeepSeek-V4.1-Flash", "glm-5.3-flash-air", "glm-5.3-flash-", "kimi-k2", "qwen3-8b"]
+        {
+            assert!(Model::ALL.iter().all(|m| !m.named_by(raw)), "{raw}");
+        }
     }
 }
