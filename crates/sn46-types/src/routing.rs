@@ -99,8 +99,14 @@ pub struct RouteQuery {
     pub now: UnixMillis,
 }
 
-/// Most slots a router tracks: 256 UIDs with 8 slots for each of 3 providers.
-pub const SLOTS_MAX: u32 = 256 * 8 * 3;
+/// Most slots a router tracks: 256 UIDs with 8 groups on each whitelisted provider, a slot per
+/// model (ADR 0028). Release one whitelists 6 providers; the old bound (3) was already short of it.
+pub const SLOTS_MAX: u32 = 256 * 8 * 8 * 4;
+const SLOTS_BY_PARTS: usize = 256 * 8 * crate::ids::PROVIDERS_SERVED_MAX * Model::ALL.len();
+crate::static_check!(
+    SLOTS_MAX as usize == SLOTS_BY_PARTS,
+    "UIDs x groups x whitelisted providers x models"
+);
 
 /// The limits a router runs every request under, as configured. Turned into
 /// [`AdmissionLimits`] once, at start-up, where every rule below is checked (G8).
