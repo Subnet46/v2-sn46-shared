@@ -3,10 +3,10 @@
 #![no_main]
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use sn46_types::ids::{Coldkey, Hotkey, Provider, Uid, UnixSecs};
+use sn46_types::ids::{Coldkey, Hotkey, Model, Provider, Uid, UnixSecs};
 use sn46_types::snapshot::{
-    Endpoint, Exclusion, Policy, PolicyId, ProxyEntry, ProxyKey, Snapshot, SnapshotParts,
-    SpeedFactor, SpeedStep,
+    Endpoint, Exclusion, Lacks, Policy, PolicyId, ProxyEntry, ProxyKey, Snapshot, SnapshotParts,
+    SpeedFactor, SpeedStep, WhitelistRow,
 };
 use sn46_types::trust::{RevocationList, SignedRevocations};
 
@@ -40,8 +40,14 @@ fn built(u: &mut Unstructured<'_>) -> arbitrary::Result<SnapshotParts> {
     let pick = |u: &mut Unstructured<'_>| -> arbitrary::Result<Provider> {
         Ok(Provider::ALL[usize::from(u8::arbitrary(u)?) % Provider::ALL.len()])
     };
+    // Absent (every model, the form before ADR 0028) or one model.
+    let model = |u: &mut Unstructured<'_>| -> arbitrary::Result<Option<Model>> {
+        let k = usize::from(u8::arbitrary(u)?) % (Model::ALL.len() + 1);
+        Ok(Model::ALL.get(k).copied())
+    };
     let mut excluded = Vec::new();
     let mut speed = Vec::new();
+    let mut whitelist = Vec::new();
     for _ in 0..u.int_in_range(0..=6)? {
         let k: u8 = u.arbitrary()?;
         let proxy = if k % 5 == 0 {
@@ -49,11 +55,27 @@ fn built(u: &mut Unstructured<'_>) -> arbitrary::Result<SnapshotParts> {
         } else {
             ProxyKey::Miner(Hotkey::from_public_key([k % 4; 32]))
         };
-        excluded.push(Exclusion { proxy, provider: pick(u)? });
+        excluded.push(Exclusion { proxy, provider: pick(u)?, model: model(u)? });
         speed.push(SpeedFactor {
             hotkey: Hotkey::from_public_key([k % 4; 32]),
             provider: pick(u)?,
+            model: model(u)?,
             step: STEPS[usize::from(k) % 5],
+        });
+        let m = model(u)?.unwrap_or(Model::DeepSeekV41Flash);
+        whitelist.push(WhitelistRow {
+            provider: pick(u)?,
+            model: m,
+            mode: m.mode(),
+            body_limit_bytes: u.arbitrary()?,
+            output_floor: u.arbitrary()?,
+            context_tokens: u.arbitrary()?,
+            lacks: Lacks {
+                images: u.arbitrary()?,
+                functions: u.arbitrary()?,
+                logprobs: u.arbitrary()?,
+                response_format: u.arbitrary()?,
+            },
         });
     }
     let policies = (0..u.int_in_range(0..=2)?)
@@ -72,7 +94,7 @@ fn built(u: &mut Unstructured<'_>) -> arbitrary::Result<SnapshotParts> {
         issued_at: UnixSecs::new(u.arbitrary()?),
         proxies,
         policies,
-        whitelist: Vec::new(),
+        whitelist,
         excluded,
         rates: Vec::new(),
         speed,

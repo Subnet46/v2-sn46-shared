@@ -64,10 +64,14 @@ const CHECKSUM_AT: usize = 248;
 /// Marks the start of a record. A zero-filled tail can never look like one.
 pub const RECORD_MAGIC: [u8; 4] = *b"S46R";
 /// The newest layout version this code writes and reads. Version 2 is a settlement whose outcome
-/// byte carries a speed step; everything else is written as version 1, byte for byte as before
-/// cost-plus. So a reader built before it (a router rolled back) refuses a version 2 record as
-/// "written by newer code", never as damage, and keeps its spool (ADR 0003 addendum).
-pub const RECORD_VERSION: u8 = 2;
+/// byte carries a speed step; version 3 one that also carries the router's expected cached tokens
+/// (ADR 0027) in the last eight bytes of our token count, which then hold our reasoning count and
+/// the expected cached count as two 32-bit numbers. Everything else is written as version 1, byte
+/// for byte as before cost-plus. So a reader built before (a router rolled back) refuses a newer
+/// record as "written by newer code", never as damage, and keeps its spool.
+pub const RECORD_VERSION: u8 = 3;
+/// The layout of a settlement whose outcome byte carries a speed step and nothing else new.
+const RECORD_VERSION_SPEED: u8 = 2;
 /// The oldest layout version this code reads: records without a speed step.
 pub const RECORD_VERSION_FIRST: u8 = 1;
 /// How many leases one hold may draw from: the two a customer can have active during a renewal.
@@ -182,6 +186,10 @@ pub struct SettlementFields {
     /// The speed step the miner's bonus was priced at; `None` when control had no factor for it.
     /// With the provider and the rate version, what the auditor recomputes `owed` from.
     pub speed: Option<SpeedStep>,
+    /// The router's count of the prompt a warm cache holds (ADR 0027); what a reference card pays
+    /// the cached rate on. At most `u32::MAX`; 0 when there was none, and in every record written
+    /// before version 3.
+    pub expected_cached: u64,
     /// Rebuilt after a router crash from a proxy's completion memory, billed as our side (C8).
     pub recovered: bool,
     pub at: UnixMillis,
@@ -282,6 +290,15 @@ impl SettlementFields {
         // (C8, ADR 0014).
         if (self.recovered || self.hedge == HedgeRole::Loser) && priced != 0 {
             return Err(RecordError::Money);
+        }
+        if self.expected_cached > u64::from(u32::MAX) {
+            return Err(RecordError::Tokens);
+        }
+        // Version 3 keeps our reasoning count in 32 bits beside the expected cached count.
+        let (_, _, ours) = served_parts(&self.served);
+        let reasoning = ours.map_or(0, |t| t.reasoning());
+        if self.expected_cached > 0 && reasoning > u64::from(u32::MAX) {
+            return Err(RecordError::Tokens);
         }
         match (self.payee, self.slot) {
             (Payee::House, None) if self.owed.units().get() == 0 => {}
@@ -509,10 +526,12 @@ impl SpoolRecord {
         put.buf
     }
 
-    /// The layout version this record is written in: 2 only for a settlement with a speed step.
+    /// The layout version this record is written in: 3 for a settlement with expected cached
+    /// tokens, 2 for one with only a speed step, else 1.
     pub const fn version(&self) -> u8 {
         match &self.body {
-            Body::Settle(settle) if settle.0.speed.is_some() => RECORD_VERSION,
+            Body::Settle(settle) if settle.0.expected_cached > 0 => RECORD_VERSION,
+            Body::Settle(settle) if settle.0.speed.is_some() => RECORD_VERSION_SPEED,
             Body::Settle(_) | Body::Return(_) => RECORD_VERSION_FIRST,
         }
     }
@@ -554,7 +573,7 @@ impl SpoolRecord {
         }
         debug_assert_eq!(take.at, 16, "the common prefix is 16 bytes");
         let body = match kind {
-            KIND_SETTLE => Body::Settle(take_settle(&mut take, code, flags)?),
+            KIND_SETTLE => Body::Settle(take_settle(&mut take, version, code, flags)?),
             KIND_RETURN => Body::Return(take_return(&mut take, code, flags)?),
             found => return Err(RecordError::Kind { found }),
         };
@@ -594,7 +613,20 @@ fn put_settle(put: &mut Put, seq: Seq, f: &SettlementFields) {
     }
     put.u64(f.at.get());
     put.tokens(billed);
-    put.tokens(ours.unwrap_or(Tokens::ZERO));
+    let ours = TokenCounts::from(ours.unwrap_or(Tokens::ZERO));
+    for count in [ours.prompt, ours.cached, ours.completion] {
+        put.u64(count);
+    }
+    if f.expected_cached > 0 {
+        // Version 3: our reasoning count never nears 2^32 (it is counted from a stream of at
+        // most 15 minutes), so it shares its word with the expected cached count.
+        debug_assert!(ours.reasoning <= u64::from(u32::MAX), "refused by SettlementFields::check");
+        let narrow = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        put.bytes(&narrow(ours.reasoning).to_le_bytes());
+        put.bytes(&narrow(f.expected_cached).to_le_bytes());
+    } else {
+        put.u64(ours.reasoning);
+    }
     let (hotkey, no) = f.slot.map_or(([0u8; 32], 0), |s| (*s.hotkey.public_key(), s.no.get()));
     put.bytes(&hotkey);
     put.bytes(&no.to_le_bytes());
@@ -615,7 +647,12 @@ fn put_settle(put: &mut Put, seq: Seq, f: &SettlementFields) {
     debug_assert_eq!(put.at, CHECKSUM_AT, "the fields fill the record exactly");
 }
 
-fn take_settle(take: &mut Take<'_>, byte: u8, flags: u8) -> Result<SettlementRecord, RecordError> {
+fn take_settle(
+    take: &mut Take<'_>,
+    version: u8,
+    byte: u8,
+    flags: u8,
+) -> Result<SettlementRecord, RecordError> {
     if flags & FLAG_LAST != 0 {
         return Err(RecordError::Reserved);
     }
@@ -628,7 +665,7 @@ fn take_settle(take: &mut Take<'_>, byte: u8, flags: u8) -> Result<SettlementRec
     let parts = [take.part(), take.part()];
     let at = UnixMillis::new(take.u64());
     let billed = take.tokens()?;
-    let ours_counts = take.tokens()?;
+    let (ours_counts, expected_cached) = take_ours(take, version)?;
     let ours = if flags & FLAG_HAS_OURS != 0 { Some(ours_counts) } else { None };
     let served = served_from(code, billed, ours)?;
     let hotkey: [u8; 32] = take.array();
@@ -675,9 +712,25 @@ fn take_settle(take: &mut Take<'_>, byte: u8, flags: u8) -> Result<SettlementRec
         hedge: HedgeRole::from_code((flags & HEDGE_MASK) >> HEDGE_SHIFT)
             .ok_or(RecordError::Code)?,
         speed,
+        expected_cached,
         recovered: flags & FLAG_RECOVERED != 0,
         at,
     })
+}
+
+/// Our token count, and the expected cached count a version 3 record keeps in its last word.
+fn take_ours(take: &mut Take<'_>, version: u8) -> Result<(Tokens, u64), RecordError> {
+    let (prompt, cached, completion) = (take.u64(), take.u64(), take.u64());
+    let (reasoning, expected_cached) = if version == RECORD_VERSION {
+        let reasoning = u32::from_le_bytes(take.array());
+        (u64::from(reasoning), u64::from(u32::from_le_bytes(take.array())))
+    } else {
+        (take.u64(), 0)
+    };
+    let ours = Tokens::new(TokenCounts { prompt, cached, completion, reasoning })
+        .map_err(|_| RecordError::Tokens)?;
+    // A version 3 record with no expected cached count is refused by the re-encode.
+    Ok((ours, expected_cached))
 }
 
 fn put_return(put: &mut Put, seq: Seq, f: &LeaseReturnFields) {
@@ -743,7 +796,7 @@ mod tests {
         let owed = if payee == Payee::House {
             Amount::ZERO
         } else {
-            card.owed(Provider::Surplus, None, tokens())
+            card.owed(Provider::Surplus, None, tokens(), 0)
         };
         let slot = match payee {
             Payee::House => None,
@@ -753,6 +806,7 @@ mod tests {
             }),
         };
         SettlementFields {
+            expected_cached: 0,
             request: RequestId::from_random(42),
             caller: Caller { customer: CustomerId::new(7), key: KeyId::new(8) },
             held: priced,
@@ -878,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn a_speed_step_only_in_version_2_and_version_3_is_newer_code() {
+    fn a_speed_step_only_in_version_2_and_version_4_is_newer_code() {
         let record = SettlementRecord::new(fields(Payee::Uid(Uid::new(12)))).unwrap();
         let good = SpoolRecord { seq: Seq::new(5), body: Body::Settle(record) }.to_bytes();
         assert_eq!(good[4], 2);
@@ -887,10 +941,46 @@ mod tests {
         let plain = SettlementRecord::new(SettlementFields { speed: None, ..fields(Payee::House) });
         let plain = SpoolRecord { seq: Seq::new(5), body: Body::Settle(plain.unwrap()) }.to_bytes();
         assert_eq!(SpoolRecord::from_bytes(&respelled(plain, 4, 2)), Err(RecordError::Reserved));
+        // Version 3 reads our reasoning and expected cached counts from one word: none here.
+        assert_eq!(SpoolRecord::from_bytes(&respelled(good, 4, 3)), Err(RecordError::Reserved));
         assert_eq!(
-            SpoolRecord::from_bytes(&respelled(good, 4, 3)),
-            Err(RecordError::Version { found: 3 })
+            SpoolRecord::from_bytes(&respelled(good, 4, 4)),
+            Err(RecordError::Version { found: 4 })
         );
+    }
+
+    #[test]
+    fn expected_cached_tokens_round_trip_in_version_3_and_zero_keeps_the_old_spelling() {
+        let base = fields(Payee::Uid(Uid::new(12)));
+        let with = SettlementFields { expected_cached: 70, ..base };
+        let record = SettlementRecord::new(with).unwrap();
+        let spooled = SpoolRecord { seq: Seq::new(9), body: Body::Settle(record) };
+        let bytes = spooled.to_bytes();
+        assert_eq!(bytes[4], 3);
+        assert_eq!(&bytes[188..192], &70u32.to_le_bytes(), "the second half of our reasoning word");
+        assert_eq!(SpoolRecord::from_bytes(&bytes), Ok(spooled));
+        let without = SettlementRecord::new(base).unwrap();
+        let old = SpoolRecord { seq: Seq::new(9), body: Body::Settle(without) }.to_bytes();
+        assert_eq!(old[4], 2, "no expected cache: written as before");
+        // A reader of version 3 reads 0 from a version 2 record's reasoning word.
+        assert_eq!(
+            SpoolRecord::from_bytes(&old).map(|r| match r.body {
+                Body::Settle(s) => s.fields().expected_cached,
+                Body::Return(_) => 1,
+            }),
+            Ok(0)
+        );
+        let huge = SettlementFields { expected_cached: u64::from(u32::MAX) + 1, ..base };
+        assert_eq!(SettlementRecord::new(huge).map(|_| ()), Err(RecordError::Tokens));
+        // Our reasoning count shares the word: past 32 bits it is refused, not clamped.
+        let wide = u64::from(u32::MAX) + 1;
+        let ours = TokenCounts { prompt: 100, cached: 10, completion: wide, reasoning: wide };
+        let served =
+            Served::Completed { provider: tokens(), ours: Some(Tokens::new(ours).unwrap()) };
+        let long = SettlementFields { served, ..with };
+        assert_eq!(SettlementRecord::new(long).map(|_| ()), Err(RecordError::Tokens));
+        let old_spelling = SettlementFields { expected_cached: 0, ..long };
+        assert!(SettlementRecord::new(old_spelling).is_ok(), "version 2 keeps 64 bits");
     }
 
     #[test]

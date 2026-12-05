@@ -95,6 +95,9 @@ pub struct Verdict<'a> {
     /// Characters of reasoning text: `reasoning_content`, or `reasoning` where a delta has no
     /// `reasoning_content` (providers that send both repeat the same text).
     pub reasoning_chars: u32,
+    /// Characters of `reasoning_content` alone: the reasoning a cleaner that keeps that member
+    /// and strips `reasoning` forwards (ADR 0028).
+    pub reasoning_content_chars: u32,
     /// Bytes of JSON in non-empty `tool_calls` arrays.
     pub tool_calls_bytes: u32,
     /// Characters of `refusal` text in the event's deltas: answer text for an output cut, though
@@ -118,6 +121,7 @@ impl Verdict<'_> {
             model: None,
             visible_chars: 0,
             reasoning_chars: 0,
+            reasoning_content_chars: 0,
             tool_calls_bytes: 0,
             refusal_chars: 0,
         }
@@ -189,6 +193,7 @@ struct Walk {
     model: Option<(Range<usize>, bool)>,
     visible_chars: u32,
     reasoning_chars: u32,
+    reasoning_content_chars: u32,
     tool_calls_bytes: u32,
     refusal_chars: u32,
 }
@@ -530,6 +535,8 @@ fn delta<E: Editor>(d: &[u8], at: usize, walk: &mut Walk, editor: &mut E) -> Opt
                 let reasoning = text.reasoning_content.or(text.reasoning).unwrap_or(0);
                 walk.visible_chars = walk.visible_chars.saturating_add(text.content);
                 walk.reasoning_chars = walk.reasoning_chars.saturating_add(reasoning);
+                let kept = text.reasoning_content.unwrap_or(0);
+                walk.reasoning_content_chars = walk.reasoning_content_chars.saturating_add(kept);
                 walk.refusal_chars = walk.refusal_chars.saturating_add(text.refusal);
                 debug_assert!(after > at);
                 return Some(after);
@@ -788,6 +795,7 @@ pub fn read<'a, E: Editor>(data: &'a [u8], editor: &mut E) -> (Verdict<'a>, usiz
         model,
         visible_chars: walk.visible_chars,
         reasoning_chars: walk.reasoning_chars,
+        reasoning_content_chars: walk.reasoning_content_chars,
         tool_calls_bytes: walk.tool_calls_bytes,
         refusal_chars: walk.refusal_chars,
     };

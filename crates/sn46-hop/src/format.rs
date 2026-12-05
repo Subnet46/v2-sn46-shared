@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use sn46_log::trace::ProxyTimings;
 use sn46_types::attest::EnvelopeError;
 use sn46_types::ids::{
-    AttemptNo, Hotkey, KeyId, Payee, Provider, ProxyIdentity, RequestId, RouterInstance, SlotId,
-    SlotNo, UnixMillis, UnixSecs,
+    AttemptNo, Hotkey, KeyId, Model, Payee, Provider, ProxyIdentity, RequestId, RouterInstance,
+    SlotId, SlotNo, UnixMillis, UnixSecs,
 };
 use sn46_types::outcome::{FaultSide, Served};
 use sn46_types::record::{HedgeRole, LeasePart, RecordError, SettlementFields, SettlementRecord};
@@ -50,7 +50,17 @@ pub enum FormatError {
 pub struct HopUsage {
     pub prompt: u64,
     pub cached: u64,
+    /// All output tokens, reasoning included.
     pub output: u64,
+    /// The part of `output` that was reasoning (ADR 0028); written only when non-zero, so a
+    /// router built before it reads a thinking-off answer.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reasoning: u64,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if signature")]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl HopUsage {
@@ -59,7 +69,7 @@ impl HopUsage {
             prompt: self.prompt,
             cached: self.cached,
             completion: self.output,
-            reasoning: 0,
+            reasoning: self.reasoning,
         })
         .map_err(|_| FormatError::Range)
         .inspect(|t| debug_assert!(t.cached() <= t.prompt(), "only possible counts"))
@@ -236,8 +246,20 @@ impl Refused {
     }
 }
 
-/// One group in `/v1/state`.
+/// One model a group serves, with its own capacity (a provider's limits are per model: DeepInfra's
+/// 200 concurrent are per model per account) (ADR 0028).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRow {
+    pub model: Model,
+    pub capacity: u32,
+    pub in_flight: u32,
+    /// 0 when open.
+    pub closed_until_ms: u64,
+}
+
+/// One group in `/v1/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupRow {
     pub id: u16,
@@ -248,6 +270,53 @@ pub struct GroupRow {
     pub in_flight: u32,
     /// 0 when open.
     pub closed_until_ms: u64,
+    /// Seconds of credit left on the group's funded accounts at their recent spend, when the
+    /// provider has a balance endpoint the proxy could read (ADR 0027); absent otherwise.
+    /// Written only when known, so routers built before it read a proxy that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runway_secs: Option<u32>,
+    /// When that runway was read, unix millis. A runway older than `RUNWAY_FRESH_MS` is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runway_at_ms: Option<u64>,
+    /// The models the group serves, each with its own capacity (ADR 0028); the group's own
+    /// capacity and in-flight are then their totals. Absent (a proxy built before it): the group
+    /// serves the launch model only, at the group's capacity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelRow>,
+}
+
+/// How long a reported runway stays true: the proxy reads balances every two minutes, so three
+/// missed reads make it unknown.
+pub const RUNWAY_FRESH_MS: u64 = 6 * 60 * 1_000;
+
+/// Below this many seconds of runway a group takes no work: the proxy skips its keys and routers
+/// leave it out (ADR 0008 amendment, Niki 3 Dec).
+pub const RUNWAY_CLOSE_SECS: u32 = 10 * 60;
+
+/// Below this many seconds the proxy logs `RunwayLow` and the miner page warns.
+pub const RUNWAY_WARN_SECS: u32 = 30 * 60;
+
+impl GroupRow {
+    /// Each model the group serves with its capacity, in-flight and closed-until: the listed rows,
+    /// or the launch model at the group's own figures for a proxy that lists none.
+    pub fn served(&self) -> Vec<ModelRow> {
+        if !self.models.is_empty() {
+            return self.models.clone();
+        }
+        vec![ModelRow {
+            model: Model::DeepSeekV41Flash,
+            capacity: self.capacity,
+            in_flight: self.in_flight,
+            closed_until_ms: self.closed_until_ms,
+        }]
+    }
+
+    /// The runway, if one was read within `RUNWAY_FRESH_MS` of `now_ms`.
+    pub fn fresh_runway(&self, now_ms: u64) -> Option<u32> {
+        let at = self.runway_at_ms?;
+        let fresh = now_ms.saturating_sub(at) <= RUNWAY_FRESH_MS;
+        fresh.then_some(self.runway_secs?)
+    }
 }
 
 /// `GET /v1/state`: the proxy's groups and who it is. Also its heartbeat (L2).
@@ -260,6 +329,21 @@ pub struct State {
     pub hotkey: Option<Hotkey>,
     pub revocation_version: u64,
     pub groups: Vec<GroupRow>,
+    /// The proxy reads snapshots whose rate cards say `basis: "reference"` (ADR 0027). One that
+    /// does not refuses such a snapshot and routers detach it, so control loads a reference card
+    /// only once every live proxy says it reads one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reads_reference: bool,
+    /// The proxy reads snapshots in the four-model form (ADR 0028: per-model exclusions and speed
+    /// factors, whitelist rows with context and capability fields). Control publishes that form
+    /// only once every live proxy says so.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reads_multimodel: bool,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if signature")]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl State {
@@ -285,13 +369,19 @@ impl State {
         }
         let keys_ok =
             self.groups.iter().all(|g| g.keys >= 1 && g.keys_dead <= g.keys && g.keys <= 8);
+        let models_ok = self.groups.iter().all(|g| {
+            g.models.len() <= Model::ALL.len()
+                && g.models.iter().enumerate().all(|(i, m)| {
+                    g.models.iter().skip(i.saturating_add(1)).all(|o| o.model != m.model)
+                })
+        });
         let ids_unique = self
             .groups
             .iter()
             .enumerate()
             .all(|(i, g)| self.groups.iter().skip(i.saturating_add(1)).all(|o| o.id != g.id));
         let version_ok = self.image_version.len() <= 64 && !self.image_version.is_empty();
-        if !keys_ok || !ids_unique || !version_ok {
+        if !keys_ok || !models_ok || !ids_unique || !version_ok {
             return Err(FormatError::Range);
         }
         debug_assert!(self.groups.iter().all(|g| g.keys_dead <= g.keys));
@@ -367,9 +457,10 @@ impl Completion {
             _ => return Err(RecordError::Payee),
         };
         let paid = slot.is_some();
-        let owed = if paid { rate.owed(self.provider, speed, tokens) } else { Owed::ZERO };
+        let owed = if paid { rate.owed(self.provider, speed, tokens, 0) } else { Owed::ZERO };
         debug_assert!(tokens.completion() <= u64::from(self.limit_tokens));
         SettlementRecord::new(SettlementFields {
+            expected_cached: 0,
             request: self.request,
             caller: Caller { customer: self.billing.customer, key: KeyId::new(0) },
             held: Charge::ZERO,

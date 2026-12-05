@@ -376,7 +376,6 @@ pub trait EnvelopeVerifier: Send + Sync {
 mod tests {
     use super::*;
     use crate::request::{Admitted, Caller};
-    use std::num::NonZeroU32;
 
     fn attested() -> Attested {
         Attested::issued_by_attestor(
@@ -394,7 +393,6 @@ mod tests {
             RequestId::from_random(0xfeed),
             Caller { customer: CustomerId::new(1), key: crate::ids::KeyId::new(1) },
             body,
-            NonZeroU32::new(4096).unwrap(),
         )
         .unwrap();
         let d = Dispatch {

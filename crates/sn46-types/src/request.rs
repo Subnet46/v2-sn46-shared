@@ -22,14 +22,18 @@ pub struct Caller {
     pub key: KeyId,
 }
 
-/// How the model must be served. Decision: thinking off for the launch model. A second mode would
-/// be a new variant with its own whitelist entries, never a flag a customer can flip.
+/// How a model must be served (ADR 0028: `Model::mode`). Each mode has its own whitelist rows; it
+/// is never a flag a customer can flip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ServingMode {
     /// The proxy forces `reasoning: {"enabled": false}` and removes every reasoning field the
     /// customer sent. Verified on DeepInfra, Cheaper Inference and Surplus, where a customer
     /// could otherwise switch it on (experiment J).
     ThinkingOff,
+    /// The proxy forces the provider's thinking-on form at its default effort and removes every
+    /// reasoning field the customer sent; reasoning streams as `reasoning_content` and is billed
+    /// as output.
+    ThinkingOn,
 }
 
 /// The fields the router reads, borrowed from the body. Unknown fields are skipped without being
@@ -59,7 +63,52 @@ pub struct ChatView<'a> {
     pub prompt_cache_key: Option<&'a RawValue>,
     #[serde(borrow)]
     pub messages: Vec<MessageView<'a>>,
+    /// Shape-changing features a provider may refuse (ADR 0028, decision 17): read raw, only
+    /// whether they are set.
+    #[serde(borrow, default)]
+    pub functions: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub function_call: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub logprobs: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub top_logprobs: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub response_format: Option<&'a RawValue>,
 }
+
+/// Whether a raw member is set to something: absent, `null` and `false` are not.
+fn set(raw: Option<&RawValue>) -> bool {
+    raw.is_some_and(|r| !matches!(r.get().trim(), "null" | "false"))
+}
+
+impl ChatView<'_> {
+    /// The features this request uses that a whitelist row may lack.
+    pub fn uses(&self) -> crate::snapshot::Lacks {
+        let text_format = self.response_format.is_some_and(|r| {
+            let compact: String = r.get().chars().filter(|c| !c.is_whitespace()).collect();
+            compact == r#"{"type":"text"}"#
+        });
+        crate::snapshot::Lacks {
+            images: self.messages.iter().any(|m| m.has_part(&IMAGE_PARTS)),
+            functions: set(self.functions) || set(self.function_call),
+            logprobs: set(self.logprobs) || set(self.top_logprobs),
+            response_format: set(self.response_format) && !text_format,
+        }
+    }
+}
+
+/// One content part's `type`, the rest skipped.
+#[derive(Debug, Deserialize)]
+struct PartKind<'a> {
+    #[serde(borrow, rename = "type", default)]
+    kind: Option<Cow<'a, str>>,
+}
+
+/// Part types that carry video, in the spellings providers document.
+const VIDEO_PARTS: [&str; 3] = ["video", "video_url", "input_video"];
+/// Part types that carry an image.
+const IMAGE_PARTS: [&str; 3] = ["image_url", "image", "input_image"];
 
 #[derive(Debug, Deserialize)]
 pub struct MessageView<'a> {
@@ -68,6 +117,41 @@ pub struct MessageView<'a> {
     /// The raw JSON of the content (a string or a parts array), not parsed.
     #[serde(borrow, default)]
     pub content: Option<&'a RawValue>,
+}
+
+impl MessageView<'_> {
+    fn has_video(&self) -> bool {
+        self.has_part(&VIDEO_PARTS)
+    }
+
+    /// Whether the content is a parts array holding a part of one of `kinds`. A string content
+    /// holds none. Each part is read on its own: one that is not an object with a string `type`
+    /// is skipped, never a reason to miss the image or video beside it (Codex, 5 Dec).
+    fn has_part(&self, kinds: &[&str]) -> bool {
+        let Some(raw) = self.content else { return false };
+        if !raw.get().trim_start().starts_with('[') {
+            return false;
+        }
+        let parts: Vec<&RawValue> = serde_json::from_str(raw.get()).unwrap_or_default();
+        debug_assert!(parts.len() <= raw.get().len(), "every part takes at least a byte");
+        parts.iter().any(|part| match serde_json::from_str::<PartKind<'_>>(part.get()) {
+            Ok(p) => p.kind.as_deref().is_some_and(|k| kinds.contains(&k)),
+            // A part whose type cannot be read (a repeated `type`, which a provider reads last
+            // wins) holds a kind it names anywhere as a string (Codex, 5 Dec).
+            Err(_) => kinds.iter().any(|k| names(part.get(), k)),
+        })
+    }
+}
+
+/// Whether `json` has `"word"` in it: the word as a whole JSON string.
+fn names(json: &str, word: &str) -> bool {
+    debug_assert!(!word.is_empty() && !word.contains('"'));
+    let bytes = json.as_bytes();
+    json.match_indices(word).any(|(at, _)| {
+        let before = at.checked_sub(1).and_then(|i| bytes.get(i));
+        let after = at.checked_add(word.len()).and_then(|i| bytes.get(i));
+        before == Some(&b'"') && after == Some(&b'"')
+    })
 }
 
 /// Deepest nesting accepted anywhere in a body. Real chat requests stay under 10.
@@ -146,6 +230,9 @@ pub enum RequestError {
     NoMessages,
     #[error("body or message count above the limit")]
     TooLarge,
+    /// No model is served with video input yet (ADR 0028); images are accepted.
+    #[error("video input is not supported")]
+    VideoUnsupported,
 }
 
 /// The output limit in force for a request: the customer's, or ours when they gave none. The proxy
@@ -180,7 +267,9 @@ impl From<OutputLimit> for OutputLimitWire {
 }
 
 impl OutputLimit {
-    pub const MAX: u32 = 65_536;
+    /// The largest limit of any model (`Model::output_max`); each model's own bound is checked
+    /// when a request is parsed.
+    pub const MAX: u32 = 131_072;
     /// A limit of 1 to `MAX` tokens. `defaulted` says it is ours, not the customer's.
     pub fn new(tokens: u32, defaulted: bool) -> Result<Self, RequestError> {
         if tokens > Self::MAX {
@@ -226,19 +315,18 @@ pub struct Admitted {
     stream: bool,
     limit: OutputLimit,
     affinity: AffinityKey,
+    uses: crate::snapshot::Lacks,
     body: Bytes,
 }
 
 impl Admitted {
     /// Validates and extracts in one pass over the body. Allocates only the small message index.
-    pub fn parse(
-        id: RequestId,
-        caller: Caller,
-        body: Bytes,
-        default_limit: NonZeroU32,
-    ) -> Result<Self, RequestError> {
+    pub fn parse(id: RequestId, caller: Caller, body: Bytes) -> Result<Self, RequestError> {
         let view = ChatView::parse(&body)?;
         let model = Model::from_request(&view.model).ok_or(RequestError::UnknownModel)?;
+        if view.messages.iter().any(MessageView::has_video) {
+            return Err(RequestError::VideoUnsupported);
+        }
         if view.n.unwrap_or(1) != 1 {
             return Err(RequestError::MultipleChoices);
         }
@@ -252,18 +340,24 @@ impl Admitted {
             (Some(x), _) | (_, Some(x)) => {
                 let x = u32::try_from(x)
                     .ok()
-                    .filter(|x| *x <= OutputLimit::MAX)
+                    .filter(|x| *x <= model.output_max())
                     .and_then(NonZeroU32::new)
                     .ok_or(RequestError::LimitOutOfRange)?;
                 OutputLimit { tokens: x, defaulted: false }
             }
-            (None, None) => OutputLimit { tokens: default_limit, defaulted: true },
+            (None, None) => OutputLimit::new(model.output_default(), true)?,
         };
         debug_assert!(limit.tokens() >= 1);
-        debug_assert!(limit.tokens() <= OutputLimit::MAX);
+        debug_assert!(limit.tokens() <= model.output_max());
+        debug_assert!(
+            !limit.defaulted() || limit.tokens() == model.output_default(),
+            "the model's default"
+        );
         debug_assert!(!view.messages.is_empty());
         let affinity = affinity_of(caller.customer, model, &view);
-        Ok(Self { id, caller, model, stream: view.stream, limit, affinity, body })
+        let uses = view.uses();
+        debug_assert!(!uses.images || view.messages.iter().any(|m| m.content.is_some()));
+        Ok(Self { id, caller, model, stream: view.stream, limit, affinity, uses, body })
     }
 
     pub const fn id(&self) -> RequestId {
@@ -283,6 +377,10 @@ impl Admitted {
     }
     pub const fn affinity(&self) -> AffinityKey {
         self.affinity
+    }
+    /// The features this request uses that a whitelist row may lack: routing skips such rows.
+    pub const fn uses(&self) -> crate::snapshot::Lacks {
+        self.uses
     }
     /// The body exactly as the customer sent it. A clone is a reference-count bump.
     pub fn body(&self) -> &Bytes {
@@ -362,6 +460,7 @@ impl HoldBound {
 mod tests {
     use super::*;
     use crate::ids::RateVersion;
+    use crate::snapshot::Lacks;
     use crate::units::PerToken;
     use crate::units::Rate;
 
@@ -370,12 +469,7 @@ mod tests {
         Caller { customer: CustomerId::new(7), key: KeyId::new(1) }
     }
     fn parse(body: String) -> Result<Admitted, RequestError> {
-        Admitted::parse(
-            RequestId::from_random(1),
-            caller(),
-            Bytes::from(body),
-            NonZeroU32::new(4096).unwrap(),
-        )
+        Admitted::parse(RequestId::from_random(1), caller(), Bytes::from(body))
     }
     fn chat(extra: &str, first: &str) -> String {
         format!(
@@ -389,15 +483,9 @@ mod tests {
         let v = ChatView::parse(&body).unwrap();
         assert!(matches!(v.model, Cow::Borrowed(_)), "no allocation for the model id");
         assert!(matches!(v.messages[0].role, Cow::Borrowed(_)));
-        let a = Admitted::parse(
-            RequestId::from_random(1),
-            caller(),
-            body.clone(),
-            NonZeroU32::new(4096).unwrap(),
-        )
-        .unwrap();
+        let a = Admitted::parse(RequestId::from_random(1), caller(), body.clone()).unwrap();
         assert_eq!(a.body().as_ptr(), body.as_ptr(), "same allocation");
-        assert!(a.stream() && a.limit().defaulted() && a.limit().tokens() == 4096);
+        assert!(a.stream() && a.limit().defaulted() && a.limit().tokens() == 32_768);
     }
 
     #[test]
@@ -415,13 +503,7 @@ mod tests {
         let at = bad.windows(4).position(|w| w == b"deep").unwrap();
         bad[at] = 0xff;
         assert_eq!(
-            Admitted::parse(
-                RequestId::from_random(1),
-                caller(),
-                Bytes::from(bad),
-                NonZeroU32::new(4096).unwrap()
-            )
-            .unwrap_err(),
+            Admitted::parse(RequestId::from_random(1), caller(), Bytes::from(bad)).unwrap_err(),
             RequestError::Malformed
         );
         // nesting far beyond any real request, hidden in an unknown field
@@ -512,5 +594,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b.worst_case(&card).units().get(), b.prompt_tokens * 3_300 + 80 * 13_200);
+    }
+
+    #[test]
+    fn each_model_has_its_own_default_and_largest_output_limit() {
+        let body = |model: &str, extra: &str| {
+            format!(r#"{{"model":"{model}",{extra}"messages":[{{"role":"user","content":"hi"}}]}}"#)
+        };
+        for (model, default, max) in [
+            (M, 32_768, 65_536),
+            ("glm-5.3-flash", 65_536, 131_072),
+            ("moonshotai/kimi-k3.1-pro", 65_536, 131_072),
+            ("Qwen/Qwen3.8-27B", 65_536, 131_072),
+        ] {
+            let a = parse(body(model, "")).unwrap();
+            assert_eq!((a.limit().tokens(), a.limit().defaulted()), (default, true), "{model}");
+            let a = parse(body(model, &format!(r#""max_tokens":{max},"#))).unwrap();
+            assert_eq!(a.limit().tokens(), max, "{model}");
+            let over = body(model, &format!(r#""max_tokens":{},"#, max + 1));
+            assert_eq!(parse(over).unwrap_err(), RequestError::LimitOutOfRange, "{model}");
+        }
+    }
+
+    #[test]
+    fn video_is_refused_and_images_and_odd_parts_are_not() {
+        let with = |part: &str| {
+            format!(
+                r#"{{"model":"{M}","messages":[{{"role":"user","content":[{{"type":"text","text":"x"}},{part}]}}]}}"#
+            )
+        };
+        for kind in ["video", "video_url", "input_video"] {
+            let part =
+                format!(r#"{{"type":"{kind}","{kind}":{{"url":"https://v.example/a.mp4"}}}}"#);
+            assert_eq!(parse(with(&part)).unwrap_err(), RequestError::VideoUnsupported, "{kind}");
+        }
+        let image = r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}"#;
+        assert!(parse(with(image)).is_ok());
+        assert!(parse(with(r#""a string part""#)).is_ok(), "a part that is no object passes on");
+        assert!(parse(with(r#"{"no_type":1}"#)).is_ok());
+    }
+
+    #[test]
+    fn a_request_says_which_features_a_row_may_lack() {
+        let with = |extra: &str, content: &str| {
+            parse(format!(
+                r#"{{"model":"{M}",{extra}"messages":[{{"role":"user","content":{content}}}]}}"#
+            ))
+            .unwrap()
+            .uses()
+        };
+        assert_eq!(with("", r#""hi""#), Lacks::NONE);
+        let image = r#"[{"type":"image_url","image_url":{"url":"data:,"}}]"#;
+        assert_eq!(with("", image), Lacks { images: true, ..Lacks::NONE });
+        let f = r#""functions":[{"name":"f"}],"#;
+        assert_eq!(with(f, r#""hi""#), Lacks { functions: true, ..Lacks::NONE });
+        assert_eq!(with(r#""logprobs":true,"#, r#""hi""#).logprobs, true);
+        assert_eq!(with(r#""logprobs":false,"functions":null,"#, r#""hi""#), Lacks::NONE);
+        let json = r#""response_format":{"type":"json_object"},"#;
+        assert!(with(json, r#""hi""#).response_format);
+        let text = r#""response_format":{ "type": "text" },"#;
+        assert!(!with(text, r#""hi""#).response_format, "plain text is no format at all");
+        assert!(Lacks { images: true, ..Lacks::NONE }.refuses(with("", image)));
+        assert!(!Lacks { functions: true, ..Lacks::NONE }.refuses(with("", image)));
+        // A part that does not read as a typed object never hides the image beside it.
+        let mixed = r#"["odd",{"type":7},{"type":"image_url","image_url":{"url":"data:,"}}]"#;
+        assert!(with("", mixed).images);
+        let video = format!(
+            r#"{{"model":"{M}","messages":[{{"role":"user","content":
+            [{{"type":7}},{{"type":"video_url","video_url":{{"url":"x"}}}}]}}]}}"#
+        );
+        assert_eq!(parse(video).err(), Some(RequestError::VideoUnsupported));
+        // A repeated `type` is read as a provider reading the last one would.
+        let twice = r#"[{"type":"text","type":"image_url","image_url":{"url":"data:,"}}]"#;
+        assert!(with("", twice).images);
+        let video = format!(
+            r#"{{"model":"{M}","messages":[{{"role":"user","content":
+            [{{"type":"video_url","type":"video_url","video_url":{{"url":"x"}}}}]}}]}}"#
+        );
+        assert_eq!(parse(video).err(), Some(RequestError::VideoUnsupported));
     }
 }

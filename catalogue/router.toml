@@ -22,6 +22,12 @@ field = "event=TableSwapped"
 class = "ignore"
 
 [[rule]]
+starts = "slot refused by the table"
+field = "event=SlotRefused"
+class = "routine"
+floor = 1
+
+[[rule]]
 starts = "configuration changed"
 field = "event=ConfigChanged"
 class = "routine"

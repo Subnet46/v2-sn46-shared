@@ -17,15 +17,19 @@ use crate::trust::SignedRevocations;
 use crate::units::{MinerSide, Payout, ProviderCosts, Rate, RateCard};
 
 /// Limits on every list, so a snapshot is bounded whoever built it.
-pub const SNAPSHOT_BYTES_MAX: usize = 8 * 1024 * 1024;
+/// A full fleet with a speed factor per proxy, provider and model fits (ADR 0028).
+pub const SNAPSHOT_BYTES_MAX: usize = 20 * 1024 * 1024;
 pub const PROXIES_MAX: usize = 4_096;
 pub const POLICIES_MAX: usize = 16;
 pub const POLICY_OS_MAX: usize = 16;
 pub const POLICY_IMAGES_MAX: usize = 64;
 pub const WHITELIST_MAX: usize = 256;
 pub const EXCLUDED_MAX: usize = 16_384;
-pub const RATE_CARDS_MAX: usize = 64;
-pub const SPEED_MAX: usize = 16_384;
+/// Every card ever loaded is published: four models' histories (ADR 0028).
+pub const RATE_CARDS_MAX: usize = 256;
+/// One factor per miner, whitelisted provider and model: since 4 Dec a measured 1.0 is published
+/// too (control).
+pub const SPEED_MAX: usize = PROXIES_MAX * crate::ids::PROVIDERS_SERVED_MAX * Model::ALL.len();
 pub const ENDPOINT_BYTES_MAX: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -182,13 +186,73 @@ pub struct WhitelistRow {
     pub body_limit_bytes: u32,
     /// Smallest output limit the provider honours (Surplus raises anything below 16 to 16).
     pub output_floor: u32,
+    /// The provider's context window for this model when below the model's own (Engy serves GLM
+    /// with 327,680): routing skips the row for a longer request. Absent: the model's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
+    /// Request features this row refuses (provider check): routing skips it for a request that
+    /// uses one. Absent: none.
+    #[serde(default, skip_serializing_if = "Lacks::is_none")]
+    pub lacks: Lacks,
 }
 
-/// A slot taken out by canaries (P5): no new traffic to this provider on this proxy.
+/// Request features a whitelist row refuses, each one that changes the answer's shape (ADR 0028):
+/// a request using one is never sent there, and the feature is never silently dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lacks {
+    /// Image parts in messages.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub images: bool,
+    /// The legacy `functions` / `function_call` pair.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub functions: bool,
+    /// `logprobs` / `top_logprobs`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub logprobs: bool,
+    /// `response_format`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub response_format: bool,
+}
+
+crate::static_check!(
+    !Lacks::NONE.refuses(Lacks {
+        images: true,
+        functions: true,
+        logprobs: true,
+        response_format: true
+    }),
+    "a row that lacks nothing refuses nothing"
+);
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if signature")]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Lacks {
+    pub const NONE: Self =
+        Self { images: false, functions: false, logprobs: false, response_format: false };
+    pub fn is_none(&self) -> bool {
+        *self == Self::NONE
+    }
+
+    /// Whether a row lacking `self` refuses a request that uses `uses`.
+    pub const fn refuses(self, uses: Self) -> bool {
+        (self.images && uses.images)
+            || (self.functions && uses.functions)
+            || (self.logprobs && uses.logprobs)
+            || (self.response_format && uses.response_format)
+    }
+}
+
+/// A slot taken out by canaries (P5): no new traffic to this provider on this proxy, for one model
+/// (ADR 0028) or, when `model` is absent (the form before it), for every model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Exclusion {
     pub proxy: ProxyKey,
     pub provider: Provider,
+    pub model: Option<Model>,
 }
 
 /// A rate card and what each provider costs us, for the house's on-us figure (X7).
@@ -227,10 +291,13 @@ impl SpeedStep {
     }
 }
 
+/// One miner's speed step on one provider, measured against one model's median (ADR 0028); absent
+/// `model` (the form before it) applies to every model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpeedFactor {
     pub hotkey: Hotkey,
     pub provider: Provider,
+    pub model: Option<Model>,
     pub step: SpeedStep,
 }
 
@@ -276,7 +343,7 @@ impl Snapshot {
         p.excluded.sort_by_key(exclusion_key);
         p.rates.sort_by_key(|r| (r.card.model().code(), r.card.version()));
         p.rates.iter_mut().for_each(|r| r.provider_costs.sort_by_key(|(p, _)| p.code()));
-        p.speed.sort_by_key(|s| (*s.hotkey.public_key(), s.provider.code()));
+        p.speed.sort_by_key(speed_key);
         p.policies.iter_mut().for_each(|policy| policy.images.sort_unstable());
         let snapshot = Self {
             version: p.version,
@@ -292,7 +359,18 @@ impl Snapshot {
         };
         snapshot.check()?;
         debug_assert_eq!(snapshot.check_order(), Ok(()), "sorted by construction");
-        Ok(snapshot)
+        snapshot.within_bytes()
+    }
+
+    /// Refused here what every reader would refuse: a snapshot over [`SNAPSHOT_BYTES_MAX`].
+    /// The lists' own limits do not add up to under it.
+    fn within_bytes(self) -> Result<Self, SnapshotError> {
+        let bytes = self.to_bytes().len();
+        debug_assert!(bytes > 0, "a checked snapshot always serialises");
+        if bytes > SNAPSHOT_BYTES_MAX {
+            return Err(SnapshotError::TooLarge);
+        }
+        Ok(self)
     }
 
     pub const fn version(&self) -> u64 {
@@ -336,16 +414,19 @@ impl Snapshot {
         self.releases = releases;
         self.check()?;
         debug_assert!(strictly_sorted(&self.releases, |r| r.record.sort_key()));
-        Ok(self)
+        self.within_bytes()
     }
     pub fn policy(&self, id: PolicyId) -> Option<&Policy> {
         debug_assert!(strictly_sorted(&self.policies, |p| p.id), "search needs order");
         self.policies.binary_search_by_key(&id, |p| p.id).ok().and_then(|i| self.policies.get(i))
     }
-    pub fn is_excluded(&self, proxy: ProxyKey, provider: Provider) -> bool {
-        let key = exclusion_key(&Exclusion { proxy, provider });
+    /// Whether canaries took this proxy's provider out for `model`, or for every model.
+    pub fn is_excluded(&self, proxy: ProxyKey, provider: Provider, model: Model) -> bool {
         debug_assert!(strictly_sorted(&self.excluded, exclusion_key), "search needs order");
-        self.excluded.binary_search_by_key(&key, exclusion_key).is_ok()
+        [None, Some(model)].into_iter().any(|model| {
+            let key = exclusion_key(&Exclusion { proxy, provider, model });
+            self.excluded.binary_search_by_key(&key, exclusion_key).is_ok()
+        })
     }
 
     /// The bytes control signs.
@@ -405,13 +486,17 @@ impl Snapshot {
         Ok(())
     }
 
-    /// A cost-plus card's costs are exactly the entry's `provider_costs`; and the model's newest
+    /// A cost-plus or reference card's costs are exactly the entry's `provider_costs`; and the
+    /// model's newest
     /// card, the one new requests are admitted under, names every provider the whitelist carries
     /// for its model, so a miner is not routed to a provider it cannot be priced for. Older cards
     /// stay as they were stored, for requests in flight and recovery: a provider whitelisted after
     /// them is paid at their dearest cost (`RateCard::owed`). A posted card is not checked here.
     fn cost_plus_holds(&self, at: usize, entry: &RateEntry) -> bool {
-        let Payout::CostPlus(costs) = entry.card.payout() else { return true };
+        let costs = match entry.card.payout() {
+            Payout::CostPlus(costs) | Payout::Reference { costs, .. } => costs,
+            Payout::Posted(_) => return true,
+        };
         let same = ProviderCosts::new(&entry.provider_costs).as_ref() == Ok(costs);
         let model = entry.card.model();
         // Sorted by (model, version): the newest of a model is the last of its run.
@@ -439,7 +524,7 @@ impl Snapshot {
             && strictly_sorted(&self.excluded, exclusion_key)
             && strictly_sorted(&self.rates, |r| (r.card.model().code(), r.card.version()))
             && self.rates.iter().all(|r| strictly_sorted(&r.provider_costs, |(p, _)| p.code()))
-            && strictly_sorted(&self.speed, |s| (*s.hotkey.public_key(), s.provider.code()))
+            && strictly_sorted(&self.speed, speed_key)
             && strictly_sorted(&self.releases, |r| r.record.sort_key());
         debug_assert!(!sorted || self.proxies.len() <= PROXIES_MAX, "limits are checked first");
         if sorted { Ok(()) } else { Err(SnapshotError::Order) }
@@ -456,18 +541,25 @@ fn proxy_sort_key(p: &ProxyEntry) -> (u8, u16, Endpoint) {
 fn whitelist_key(w: &WhitelistRow) -> (u8, u8, u8) {
     let mode = match w.mode {
         ServingMode::ThinkingOff => 1,
+        ServingMode::ThinkingOn => 2,
     };
     (w.provider.code(), w.model.code(), mode)
 }
 
-fn exclusion_key(e: &Exclusion) -> ([u8; 33], u8) {
+fn exclusion_key(e: &Exclusion) -> ([u8; 33], u8, u8) {
     let mut key = [0u8; 33];
     if let ProxyKey::Miner(hotkey) = e.proxy {
         key[0] = 1;
         key[1..].copy_from_slice(hotkey.public_key());
     }
     debug_assert_eq!(key[0] == 1, matches!(e.proxy, ProxyKey::Miner(_)), "the house sorts first");
-    (key, e.provider.code())
+    debug_assert!(e.model.is_none_or(|m| m.code() != 0), "0 stands for every model");
+    (key, e.provider.code(), e.model.map_or(0, Model::code))
+}
+
+fn speed_key(s: &SpeedFactor) -> ([u8; 32], u8, u8) {
+    debug_assert!(s.model.is_none_or(|m| m.code() != 0), "0 stands for every model");
+    (*s.hotkey.public_key(), s.provider.code(), s.model.map_or(0, Model::code))
 }
 
 fn strictly_sorted<T, K: Ord>(items: &[T], key: impl Fn(&T) -> K) -> bool {
@@ -551,6 +643,9 @@ mod wire {
         /// A hotkey, or absent for the house.
         hotkey: Option<Hotkey>,
         provider: Provider,
+        /// Absent: every model (the form before ADR 0028).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Model>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -563,31 +658,51 @@ mod wire {
     /// A rate card as every snapshot reader since launch reads it. A cost-plus card is written
     /// with a zero `payout` (a posted card never has one) and its costs are `provider_costs`, so
     /// a proxy built before cost-plus still reads the snapshot byte for byte.
+    ///
+    /// A reference card (ADR 0027) carries its rate as `payout` and says so in `basis`, which no
+    /// other card writes: a posted card's `provider_costs` may be non-empty too, so the shape alone
+    /// cannot tell them apart. A reader built before `basis` refuses a snapshot that has one (the
+    /// spelling is checked), so every reader ships before control publishes a reference card.
     #[derive(Serialize, Deserialize)]
     struct Card {
         version: RateVersion,
         model: Model,
         price: Rate<CustomerSide>,
         payout: Rate<MinerSide>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis: Option<Basis>,
+    }
+
+    /// How a card's `payout` is read when it is not a posted rate.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Basis {
+        Reference,
     }
 
     fn card_doc(card: &RateCard) -> Card {
-        let payout = match card.payout() {
-            Payout::Posted(rate) => *rate,
-            Payout::CostPlus(_) => Rate::ZERO,
+        let (payout, basis) = match card.payout() {
+            Payout::Posted(rate) => (*rate, None),
+            Payout::CostPlus(_) => (Rate::ZERO, None),
+            Payout::Reference { rate, .. } => (*rate, Some(Basis::Reference)),
         };
         debug_assert!(matches!(card.payout(), Payout::CostPlus(_)) == payout.is_zero());
-        Card { version: card.version(), model: card.model(), price: *card.price(), payout }
+        let (version, model, price) = (card.version(), card.model(), *card.price());
+        Card { version, model, price, payout, basis }
     }
 
     fn card_from(
         card: Card,
         costs: &[(Provider, Rate<MinerSide>)],
     ) -> Result<RateCard, SnapshotError> {
-        let built = if card.payout.is_zero() {
-            RateCard::cost_plus(card.version, card.model, card.price, costs)
-        } else {
-            RateCard::new(card.version, card.model, card.price, card.payout)
+        let built = match card.basis {
+            Some(Basis::Reference) => {
+                RateCard::reference(card.version, card.model, card.price, card.payout, costs)
+            }
+            None if card.payout.is_zero() => {
+                RateCard::cost_plus(card.version, card.model, card.price, costs)
+            }
+            None => RateCard::new(card.version, card.model, card.price, card.payout),
         };
         built.map_err(|_| SnapshotError::Rates)
     }
@@ -604,7 +719,24 @@ mod wire {
     struct Speed {
         hotkey: Hotkey,
         provider: Provider,
+        /// Absent: every model (the form before ADR 0028).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Model>,
         step: SpeedStep,
+    }
+
+    impl Excluded {
+        fn into_exclusion(self) -> Exclusion {
+            let proxy = self.hotkey.map_or(ProxyKey::House, ProxyKey::Miner);
+            Exclusion { proxy, provider: self.provider, model: self.model }
+        }
+    }
+
+    impl Speed {
+        fn into_factor(self) -> SpeedFactor {
+            let Self { hotkey, provider, model, step } = self;
+            SpeedFactor { hotkey, provider, model, step }
+        }
     }
 
     #[derive(Serialize, Deserialize)]
@@ -632,6 +764,7 @@ mod wire {
                             ProxyKey::House => None,
                         },
                         provider: e.provider,
+                        model: e.model,
                     })
                     .collect(),
                 rates: s
@@ -649,7 +782,12 @@ mod wire {
                 speed: s
                     .speed
                     .iter()
-                    .map(|f| Speed { hotkey: f.hotkey, provider: f.provider, step: f.step })
+                    .map(|f| Speed {
+                        hotkey: f.hotkey,
+                        provider: f.provider,
+                        model: f.model,
+                        step: f.step,
+                    })
                     .collect(),
                 revocations: Revocations {
                     list: hex(&s.revocations.list.to_bytes()),
@@ -728,14 +866,7 @@ mod wire {
                 proxies,
                 policies,
                 whitelist: self.whitelist,
-                excluded: self
-                    .excluded
-                    .into_iter()
-                    .map(|e| Exclusion {
-                        proxy: e.hotkey.map_or(ProxyKey::House, ProxyKey::Miner),
-                        provider: e.provider,
-                    })
-                    .collect(),
+                excluded: self.excluded.into_iter().map(Excluded::into_exclusion).collect(),
                 rates: self
                     .rates
                     .into_iter()
@@ -745,11 +876,7 @@ mod wire {
                         Ok(RateEntry { card: card_from(r.card, &provider_costs)?, provider_costs })
                     })
                     .collect::<Result<_, SnapshotError>>()?,
-                speed: self
-                    .speed
-                    .into_iter()
-                    .map(|s| SpeedFactor { hotkey: s.hotkey, provider: s.provider, step: s.step })
-                    .collect(),
+                speed: self.speed.into_iter().map(Speed::into_factor).collect(),
                 revocations: SignedRevocations {
                     list,
                     signature: unhex(&self.revocations.signature).ok_or(SnapshotError::Hex)?,
@@ -846,10 +973,16 @@ mod tests {
                 mode: ServingMode::ThinkingOff,
                 body_limit_bytes: 10_000_000,
                 output_floor: 16,
+                context_tokens: None,
+                lacks: Lacks::NONE,
             }],
             excluded: vec![
-                Exclusion { proxy: ProxyKey::Miner(hotkey(2)), provider: Provider::Surplus },
-                Exclusion { proxy: ProxyKey::House, provider: Provider::DeepInfra },
+                Exclusion {
+                    proxy: ProxyKey::Miner(hotkey(2)),
+                    provider: Provider::Surplus,
+                    model: None,
+                },
+                Exclusion { proxy: ProxyKey::House, provider: Provider::DeepInfra, model: None },
             ],
             rates: vec![RateEntry {
                 card,
@@ -858,6 +991,7 @@ mod tests {
             speed: vec![SpeedFactor {
                 hotkey: hotkey(2),
                 provider: Provider::Surplus,
+                model: None,
                 step: SpeedStep::OneAndQuarter,
             }],
             revocations: SignedRevocations {
@@ -868,16 +1002,93 @@ mod tests {
     }
 
     #[test]
+    fn a_full_fleet_measured_on_every_provider_fits_one_snapshot_and_more_is_refused_when_built() {
+        let mut p = parts();
+        let key = |i: usize| {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
+            Hotkey::from_public_key(k)
+        };
+        let long =
+            |i: usize| format!("https://{i:04}{}.ex:8443", "m".repeat(ENDPOINT_BYTES_MAX - 21));
+        p.proxies = (0..PROXIES_MAX)
+            .map(|i| ProxyEntry::Miner {
+                hotkey: key(i),
+                uid: Uid::new(u16::try_from(i).unwrap()),
+                coldkey: Coldkey::from_public_key([3; 32]),
+                endpoint: Endpoint::new(&long(i)).unwrap(),
+                policy: PolicyId::new(1),
+            })
+            .collect();
+        p.excluded.clear();
+        p.speed = (0..PROXIES_MAX)
+            .flat_map(|i| {
+                Provider::ALL[..crate::ids::PROVIDERS_SERVED_MAX].iter().flat_map(
+                    move |&provider| {
+                        Model::ALL.map(|model| SpeedFactor {
+                            hotkey: key(i),
+                            provider,
+                            model: Some(model),
+                            step: SpeedStep::OneAndQuarter,
+                        })
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(p.speed.len(), SPEED_MAX);
+        let bytes = Snapshot::new(p.clone()).unwrap().to_bytes();
+        assert!(bytes.len() <= SNAPSHOT_BYTES_MAX, "{} bytes", bytes.len());
+        assert!(
+            bytes.len() > SNAPSHOT_BYTES_MAX * 3 / 4,
+            "the limit is not loose: {}",
+            bytes.len()
+        );
+        // Every exclusion on top: over the bytes limit, refused when built, as when read.
+        p.excluded = (0..EXCLUDED_MAX)
+            .map(|i| Exclusion {
+                proxy: ProxyKey::Miner(key(i % PROXIES_MAX)),
+                provider: Provider::ALL[i / PROXIES_MAX],
+                model: Some(Model::KimiK31Pro),
+            })
+            .collect();
+        assert_eq!(Snapshot::new(p), Err(SnapshotError::TooLarge));
+    }
+
+    #[test]
     fn a_snapshot_round_trips_through_its_one_spelling() {
         let s = Snapshot::new(parts()).unwrap();
         let bytes = s.to_bytes();
         assert_eq!(Snapshot::parse(&bytes), Ok(s.clone()));
-        assert!(s.is_excluded(ProxyKey::House, Provider::DeepInfra));
-        assert!(!s.is_excluded(ProxyKey::House, Provider::Surplus));
+        assert!(s.is_excluded(ProxyKey::House, Provider::DeepInfra, Model::KimiK31Pro));
+        assert!(!s.is_excluded(ProxyKey::House, Provider::Surplus, Model::DeepSeekV41Flash));
         assert_eq!(
             s.policy(PolicyId::new(1)).map(|p| p.images.clone()),
             Some(vec![[4; 32], [5; 32]])
         );
+    }
+
+    #[test]
+    fn a_snapshot_without_per_model_facts_is_spelled_as_before_and_one_with_them_round_trips() {
+        // Readers built before ADR 0028 refuse unknown fields: until control switches, the
+        // snapshot it publishes has none of the new keys.
+        let text = String::from_utf8(Snapshot::new(parts()).unwrap().to_bytes()).unwrap();
+        for key in [r#""model":"moonshot"#, "lacks", "context_tokens"] {
+            assert!(!text.contains(key), "{key} in {text}");
+        }
+        assert_eq!(text.matches(r#""model":"#).count(), 2, "the whitelist row and the card only");
+        let mut p = parts();
+        p.whitelist[0].context_tokens = Some(327_680);
+        p.whitelist[0].lacks = Lacks { images: true, ..Lacks::NONE };
+        p.excluded = vec![Exclusion {
+            proxy: ProxyKey::House,
+            provider: Provider::Surplus,
+            model: Some(Model::Qwen38_27b),
+        }];
+        p.speed[0].model = Some(Model::KimiK31Pro);
+        let s = Snapshot::new(p).unwrap();
+        assert_eq!(Snapshot::parse(&s.to_bytes()), Ok(s.clone()));
+        assert!(s.is_excluded(ProxyKey::House, Provider::Surplus, Model::Qwen38_27b));
+        assert!(!s.is_excluded(ProxyKey::House, Provider::Surplus, Model::KimiK31Pro));
     }
 
     fn cost_plus(costs: &[(Provider, Rate<MinerSide>)]) -> SnapshotParts {
@@ -900,6 +1111,38 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains(r#""payout":{"prompt":0,"cached":0,"completion":0}}"#), "{text}");
         assert!(matches!(s.rates()[0].card.payout(), Payout::CostPlus(_)));
+    }
+
+    #[test]
+    fn a_reference_card_says_so_and_a_posted_card_with_costs_stays_posted() {
+        let cost = Rate::new(PerToken { prompt: 1, cached: 1, completion: 5 }).unwrap();
+        let price = Rate::new(PerToken { prompt: 30, cached: 6, completion: 120 }).unwrap();
+        let rate = Rate::new(PerToken { prompt: 15, cached: 5, completion: 70 }).unwrap();
+        let (v, m) = (RateVersion::new(3), Model::DeepSeekV41Flash);
+        let mut p = parts();
+        let card = RateCard::reference(v, m, price, rate, &[(Provider::Surplus, cost)]).unwrap();
+        p.rates = vec![RateEntry { card, provider_costs: vec![(Provider::Surplus, cost)] }];
+        let s = Snapshot::new(p).unwrap();
+        let bytes = s.to_bytes();
+        assert_eq!(Snapshot::parse(&bytes), Ok(s.clone()));
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(r#""basis":"reference""#), "{text}");
+        assert!(matches!(s.rates()[0].card.payout(), Payout::Reference { .. }));
+        // A posted card stored with provider costs (the launch card) is still posted, spelled as
+        // before: no `basis`.
+        let mut p = parts();
+        let posted = RateCard::new(v, m, price, rate).unwrap();
+        p.rates = vec![RateEntry { card: posted, provider_costs: vec![(Provider::Surplus, cost)] }];
+        let s = Snapshot::new(p).unwrap();
+        let text = String::from_utf8(s.to_bytes()).unwrap();
+        assert!(!text.contains("basis"), "{text}");
+        assert!(matches!(s.rates()[0].card.payout(), Payout::Posted(_)));
+        // A reference card that misses a whitelisted provider's cost is refused, as cost-plus is.
+        let mut p = parts();
+        let short = RateCard::reference(v, m, price, rate, &[(Provider::DeepInfra, cost)]).unwrap();
+        p.rates =
+            vec![RateEntry { card: short, provider_costs: vec![(Provider::DeepInfra, cost)] }];
+        assert_eq!(Snapshot::new(p), Err(SnapshotError::Rates));
     }
 
     #[test]

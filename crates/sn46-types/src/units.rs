@@ -236,6 +236,8 @@ pub enum RateError {
     BonusBand,
     #[error("a rate file states neither, or both, a posted payout and a bonus band")]
     PayoutForm,
+    #[error("a reference rate that, with the largest bonus, exceeds the customer price")]
+    ReferenceAbovePrice,
 }
 
 /// Units per token, by name.
@@ -425,7 +427,19 @@ pub enum Payout {
     /// The provider's cost plus a bonus by speed step (ADR 0003 addendum, Niki 2 Dec). May exceed
     /// the customer price for a dear provider: emission pays first.
     CostPlus(ProviderCosts),
+    /// One reference rate for every provider, plus the speed bonus on it, on a cache basis the
+    /// router computes (`expected_cached`), capped at `CAP_BP` of what the tokens are priced to the
+    /// customer (ADR 0027, Niki 3 Dec). The provider costs stay for the whitelist's price gate and
+    /// the suggestion of the next rate; owed never reads them.
+    Reference { rate: Rate<MinerSide>, costs: ProviderCosts },
 }
+
+/// What a reference card pays at most, as a share of the customer price of the same tokens: 95%,
+/// in basis points. Closes the wash trade: a miner paying itself as a customer never gets back
+/// more than it paid.
+pub const CAP_BP: u64 = 9_500;
+
+crate::static_check!(CAP_BP <= BP_ONE, "the cap is a share of the price");
 
 /// One immutable line of the rate card: what the customer pays and what the miner is paid for one
 /// model.
@@ -494,20 +508,50 @@ impl RateCard {
     /// provider costs. Control and the validator both read files through this, so they cannot
     /// disagree on what a file means.
     pub fn from_file(file: RateFileParts<'_>) -> Result<Self, RateError> {
-        let RateFileParts { version, model, price, payout, bonus, costs } = file;
+        let RateFileParts { version, model, price, payout, bonus, reference, costs } = file;
         let price = Rate::new(price)?;
-        match (payout, bonus) {
-            (Some(payout), None) => Self::new(version, model, price, Rate::new(payout)?),
-            (None, Some((min, max))) => {
+        let rows = || -> Result<Vec<_>, RateError> {
+            costs.iter().map(|&(p, cost)| Ok((p, Rate::new(cost)?))).collect()
+        };
+        match (payout, bonus, reference) {
+            (Some(payout), None, None) => Self::new(version, model, price, Rate::new(payout)?),
+            (None, Some((min, max)), None) => {
                 check_bonus_percent(min, max)?;
-                let costs: Vec<_> = costs
-                    .iter()
-                    .map(|&(p, cost)| Ok((p, Rate::new(cost)?)))
-                    .collect::<Result<_, RateError>>()?;
-                Self::cost_plus(version, model, price, &costs)
+                Self::cost_plus(version, model, price, &rows()?)
+            }
+            (None, Some((min, max)), Some(rate)) => {
+                check_bonus_percent(min, max)?;
+                Self::reference(version, model, price, Rate::new(rate)?, &rows()?)
             }
             _ => Err(RateError::PayoutForm),
         }
+    }
+
+    /// A card that pays every miner the reference `rate` plus the speed bonus, whatever its
+    /// provider costs. With the largest bonus the rate stays at or below the price on every kind,
+    /// so a request's payout is covered by its customer once emission no longer is.
+    pub fn reference(
+        version: RateVersion,
+        model: Model,
+        price: Rate<CustomerSide>,
+        rate: Rate<MinerSide>,
+        costs: &[(Provider, Rate<MinerSide>)],
+    ) -> Result<Self, RateError> {
+        if rate.is_zero() {
+            return Err(RateError::ZeroPayout);
+        }
+        let fits = |r: u64, p: u64| {
+            u128::from(r).saturating_mul(u128::from(BP_ONE.saturating_add(BONUS_MAX_BP)))
+                <= u128::from(p).saturating_mul(u128::from(BP_ONE))
+        };
+        let within = fits(rate.prompt, price.prompt)
+            && fits(rate.cached, price.cached)
+            && fits(rate.completion, price.completion);
+        if !within {
+            return Err(RateError::ReferenceAbovePrice);
+        }
+        let costs = ProviderCosts::new(costs)?;
+        Ok(Self { version, model, price, payout: Payout::Reference { rate, costs } })
     }
 
     /// The same card under another version number.
@@ -525,14 +569,40 @@ impl RateCard {
     /// costs: a miner who served is never paid nothing. That happens for a request pinned to an
     /// older card that lands on a provider whitelisted after it (the snapshot requires only the
     /// newest card to price the whitelist), so it is an operating case, not a bug.
-    pub fn owed(&self, provider: Provider, speed: Option<SpeedStep>, tokens: Tokens) -> Owed {
+    ///
+    /// Reference: `(R_c x E + R_in x (prompt - E) + R_out x completion) x (10_000 + bonus_bp) /
+    /// 10_000`, where `E` is `expected_cached` (the router's count of the prompt a warm cache
+    /// holds, at most the prompt), and never above `CAP_BP` of the customer price of `tokens`.
+    /// The provider's own cached count only enters through the cap.
+    pub fn owed(
+        &self,
+        provider: Provider,
+        speed: Option<SpeedStep>,
+        tokens: Tokens,
+        expected_cached: u64,
+    ) -> Owed {
         match &self.payout {
             Payout::Posted(rate) => rate.priced(tokens),
             Payout::CostPlus(costs) => {
                 let cost = costs.get(provider).unwrap_or_else(|| costs.dearest());
                 plus_bonus(cost.priced(tokens), bonus_bp(speed))
             }
+            Payout::Reference { rate, .. } => {
+                let basis = rate.priced(on_expected_cache(tokens, expected_cached));
+                let owed = plus_bonus(basis, bonus_bp(speed));
+                owed.min(self.cap(tokens))
+            }
         }
+    }
+
+    /// `CAP_BP` of the customer price of `tokens`, rounded down.
+    fn cap(&self, tokens: Tokens) -> Owed {
+        let priced = u128::from(self.price.priced(tokens).units().get());
+        let capped = priced.saturating_mul(u128::from(CAP_BP)).checked_div(u128::from(BP_ONE));
+        let capped = capped.unwrap_or(0);
+        let capped = Owed::new(Units::new(u64::try_from(capped).unwrap_or(u64::MAX)));
+        debug_assert!(capped.units().get() <= self.price.priced(tokens).units().get());
+        capped
     }
 
     /// The most any miner can be owed for `tokens` under this card: the summary's per-line cap.
@@ -540,8 +610,27 @@ impl RateCard {
         match &self.payout {
             Payout::Posted(rate) => rate.priced(tokens),
             Payout::CostPlus(costs) => plus_bonus(costs.dearest().priced(tokens), BONUS_MAX_BP),
+            // No cache expected is the dearest basis: a cached token never costs more.
+            Payout::Reference { rate, .. } => {
+                plus_bonus(rate.priced(on_expected_cache(tokens, 0)), BONUS_MAX_BP)
+                    .min(self.cap(tokens))
+            }
         }
     }
+}
+
+/// `tokens` with the cached count replaced by `expected_cached`, clamped to the prompt: the basis a
+/// reference card pays on, whatever the provider reported.
+fn on_expected_cache(tokens: Tokens, expected_cached: u64) -> Tokens {
+    let counts = TokenCounts {
+        prompt: tokens.prompt(),
+        cached: expected_cached.min(tokens.prompt()),
+        completion: tokens.completion(),
+        reasoning: tokens.reasoning(),
+    };
+    let basis = Tokens::new(counts).unwrap_or(tokens);
+    debug_assert!(basis.cached() <= basis.prompt(), "clamped to the prompt");
+    basis
 }
 
 /// What a rate file states, by name.
@@ -552,8 +641,10 @@ pub struct RateFileParts<'a> {
     pub price: PerToken,
     /// A posted payout (cards before cost-plus).
     pub payout: Option<PerToken>,
-    /// `(bonus_min, bonus_max)` in whole percent (cost-plus cards).
+    /// `(bonus_min, bonus_max)` in whole percent (cost-plus and reference cards).
     pub bonus: Option<(u64, u64)>,
+    /// The reference rate (reference cards, with a bonus band).
+    pub reference: Option<PerToken>,
     /// What each provider costs; the card's rows when cost-plus.
     pub costs: &'a [(Provider, PerToken)],
 }
@@ -601,7 +692,7 @@ mod tests {
                 .unwrap();
         assert_eq!(card().price().priced(t).units().get(), 600 * 3_300 + 400 * 66 + 500 * 13_200);
         assert_eq!(
-            card().owed(Provider::Surplus, None, t).units().get(),
+            card().owed(Provider::Surplus, None, t, 0).units().get(),
             600 * 3_000 + 400 * 60 + 500 * 12_000,
             "a posted card pays its one rate, whatever the provider and speed"
         );
@@ -655,12 +746,17 @@ mod tests {
                 let kinds = [(million(1, 0, 0), prompt), (million(0, 1, 0), cached)];
                 for (tokens, cost) in kinds.into_iter().chain([(million(0, 0, 1), completion)]) {
                     let want = cost * 1_000_000 * (10_000 + bp) / 10_000;
-                    assert_eq!(card.owed(p, speed, tokens).units().get(), want, "{p:?} {speed:?}");
+                    assert_eq!(
+                        card.owed(p, speed, tokens, 0).units().get(),
+                        want,
+                        "{p:?} {speed:?}"
+                    );
                 }
             }
         }
         // RedPill at the fastest step: above the customer price, accepted (emission pays first).
-        let redpill = card.owed(Provider::RedPill, Some(SpeedStep::OneAndAHalf), million(1, 0, 0));
+        let redpill =
+            card.owed(Provider::RedPill, Some(SpeedStep::OneAndAHalf), million(1, 0, 0), 0);
         assert!(redpill.units().get() > card.price().priced(million(1, 0, 0)).units().get());
     }
 
@@ -670,10 +766,10 @@ mod tests {
         // Surplus cached costs 51; one cached token at 10% is 56.1 units: paid 56.
         let one_cached =
             Tokens::new(TokenCounts { prompt: 1, cached: 1, completion: 0, reasoning: 0 });
-        assert_eq!(card.owed(Provider::Surplus, None, one_cached.unwrap()).units().get(), 56);
+        assert_eq!(card.owed(Provider::Surplus, None, one_cached.unwrap(), 0).units().get(), 56);
         // Ten of them are 561 units: rounded once for the request, not per token.
         let ten = Tokens::new(TokenCounts { prompt: 10, cached: 10, completion: 0, reasoning: 0 });
-        assert_eq!(card.owed(Provider::Surplus, None, ten.unwrap()).units().get(), 561);
+        assert_eq!(card.owed(Provider::Surplus, None, ten.unwrap(), 0).units().get(), 561);
     }
 
     #[test]
@@ -681,10 +777,10 @@ mod tests {
         // A request pinned to an older card, served by a provider whitelisted after it.
         let card = launch_card();
         let t = million(1, 0, 1);
-        let dearest = card.owed(Provider::RedPill, None, t);
-        assert_eq!(card.owed(Provider::Telnyx, None, t), dearest);
+        let dearest = card.owed(Provider::RedPill, None, t, 0);
+        assert_eq!(card.owed(Provider::Telnyx, None, t, 0), dearest);
         assert_eq!(
-            card.owed(Provider::Telnyx, Some(SpeedStep::OneAndAHalf), t),
+            card.owed(Provider::Telnyx, Some(SpeedStep::OneAndAHalf), t, 0),
             card.owed_ceiling(t)
         );
     }
@@ -695,9 +791,9 @@ mod tests {
         let t = million(3, 2, 1);
         let ceiling = card.owed_ceiling(t);
         for (p, ..) in LAUNCH_COSTS {
-            assert!(card.owed(p, Some(SpeedStep::OneAndAHalf), t) <= ceiling);
+            assert!(card.owed(p, Some(SpeedStep::OneAndAHalf), t, 0) <= ceiling);
         }
-        assert_eq!(ceiling, card.owed(Provider::RedPill, Some(SpeedStep::OneAndAHalf), t));
+        assert_eq!(ceiling, card.owed(Provider::RedPill, Some(SpeedStep::OneAndAHalf), t, 0));
     }
 
     #[test]
@@ -721,6 +817,7 @@ mod tests {
             price: per(3_000),
             payout,
             bonus,
+            reference: None,
             costs: &[(Provider::Engy, PerToken { prompt: 600, cached: 60, completion: 2_400 })],
         };
         assert!(matches!(
@@ -737,6 +834,115 @@ mod tests {
             Err(RateError::PayoutForm)
         );
         assert_eq!(RateCard::from_file(file(None, Some((5, 20)))), Err(RateError::BonusBand));
+    }
+
+    /// The first reference card (ADR 0027): R = $0.15 / $0.0045 / $0.71 per million.
+    fn reference_card() -> RateCard {
+        let costs: Vec<_> = LAUNCH_COSTS
+            .iter()
+            .map(|&(p, prompt, cached, completion)| {
+                (p, Rate::new(PerToken { prompt, cached, completion }).unwrap())
+            })
+            .collect();
+        let price = Rate::new(PerToken { prompt: 3_000, cached: 54, completion: 12_000 }).unwrap();
+        let rate = Rate::new(PerToken { prompt: 1_500, cached: 45, completion: 7_100 }).unwrap();
+        RateCard::reference(RateVersion::new(3), Model::DeepSeekV41Flash, price, rate, &costs)
+            .unwrap()
+    }
+
+    fn counts(prompt: u64, cached: u64, completion: u64) -> Tokens {
+        Tokens::new(TokenCounts { prompt, cached, completion, reasoning: 0 }).unwrap()
+    }
+
+    #[test]
+    fn a_reference_card_pays_the_rate_whatever_the_provider_costs() {
+        let card = reference_card();
+        // 1,000 fresh prompt tokens and 100 out at the smallest bonus: (1,500,000 + 710,000) x 1.1.
+        for &(p, ..) in &LAUNCH_COSTS {
+            assert_eq!(card.owed(p, None, counts(1_000, 0, 100), 0).units().get(), 2_431_000);
+        }
+        let fastest =
+            card.owed(Provider::Engy, Some(SpeedStep::OneAndAHalf), counts(1_000, 0, 100), 0);
+        assert_eq!(fastest.units().get(), 2_652_000, "x 1.2 at the fastest step");
+    }
+
+    #[test]
+    fn a_cache_hit_the_router_expected_costs_the_miner_nothing() {
+        let card = reference_card();
+        // 800 of 1,000 prompt tokens expected warm: 800 x 45 + 200 x 1,500 + 100 x 7,100, x 1.1.
+        let want = (800 * 45 + 200 * 1_500 + 100 * 7_100) * 11 / 10;
+        let hit = card.owed(Provider::DeepInfra, None, counts(1_000, 800, 100), 800);
+        let miss = card.owed(Provider::DeepInfra, None, counts(1_000, 0, 100), 800);
+        assert_eq!(hit.units().get(), want);
+        assert_eq!(miss, hit, "what the provider reports does not move the pay");
+        // So the hit, which lowers the provider's bill, raises the miner's margin.
+        let expected_above_prompt =
+            card.owed(Provider::DeepInfra, None, counts(1_000, 0, 100), 5_000);
+        let all = card.owed(Provider::DeepInfra, None, counts(1_000, 0, 100), 1_000);
+        assert_eq!(expected_above_prompt, all, "clamped to the prompt");
+    }
+
+    #[test]
+    fn a_reference_payout_never_exceeds_95_percent_of_the_customer_price() {
+        let card = reference_card();
+        // A million prompt tokens the provider served from cache while the router expected none:
+        // the basis is the fresh rate, the customer pays the cached one, and the cap binds.
+        let wash = card.owed(Provider::OpenScale, None, counts(1_000_000, 1_000_000, 0), 0);
+        assert_eq!(wash.units().get(), 1_000_000 * 54 * 95 / 100);
+        assert!(wash <= card.owed_ceiling(counts(1_000_000, 1_000_000, 0)));
+        for e in [0, 500, 1_000] {
+            for speed in [None, Some(SpeedStep::OneAndAHalf)] {
+                let t = counts(1_000, 300, 50);
+                let owed = card.owed(Provider::RedPill, speed, t, e);
+                assert!(owed.units().get() <= card.price().priced(t).units().get() * 95 / 100);
+                assert!(owed <= card.owed_ceiling(t), "{e} {speed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reference_rate_above_the_price_with_the_largest_bonus_is_refused() {
+        let (v, m) = (RateVersion::new(3), Model::DeepSeekV41Flash);
+        let price = Rate::new(PerToken { prompt: 3_000, cached: 54, completion: 12_000 }).unwrap();
+        let cost = [(
+            Provider::Engy,
+            Rate::new(PerToken { prompt: 600, cached: 60, completion: 2_400 }).unwrap(),
+        )];
+        let rate =
+            |prompt, cached| Rate::new(PerToken { prompt, cached, completion: 7_100 }).unwrap();
+        assert!(
+            RateCard::reference(v, m, price, rate(2_500, 45), &cost).is_ok(),
+            "2,500 x 1.2 = 3,000"
+        );
+        assert_eq!(
+            RateCard::reference(v, m, price, rate(2_501, 45), &cost),
+            Err(RateError::ReferenceAbovePrice)
+        );
+        assert_eq!(
+            RateCard::reference(v, m, price, rate(1_500, 46), &cost),
+            Err(RateError::ReferenceAbovePrice),
+            "46 x 1.2 is above the cached price of 54"
+        );
+        assert_eq!(RateCard::reference(v, m, price, rate(1_500, 45), &[]), Err(RateError::NoCosts));
+        let per = PerToken { prompt: 1_500, cached: 45, completion: 7_100 };
+        let file = |payout, bonus, reference| RateFileParts {
+            version: v,
+            model: m,
+            price: PerToken { prompt: 3_000, cached: 54, completion: 12_000 },
+            payout,
+            bonus,
+            reference,
+            costs: &[(Provider::Engy, PerToken { prompt: 600, cached: 60, completion: 2_400 })],
+        };
+        assert!(matches!(
+            RateCard::from_file(file(None, Some((10, 20)), Some(per))).map(|c| *c.payout()),
+            Ok(Payout::Reference { .. })
+        ));
+        assert_eq!(RateCard::from_file(file(None, None, Some(per))), Err(RateError::PayoutForm));
+        assert_eq!(
+            RateCard::from_file(file(Some(per), Some((10, 20)), Some(per))),
+            Err(RateError::PayoutForm)
+        );
     }
 
     #[test]

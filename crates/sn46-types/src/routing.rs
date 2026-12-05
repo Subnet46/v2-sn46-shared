@@ -66,6 +66,11 @@ pub struct SlotView {
     /// The largest request body its provider accepts (the whitelist row, O13): a larger body
     /// skips it before any attempt.
     pub body_limit_bytes: u32,
+    /// The provider's context window for the slot's model (the whitelist row, else the model's
+    /// own): a request whose prompt bound plus output limit is larger skips it (ADR 0028).
+    pub context_tokens: u32,
+    /// Request features the provider refuses for the model: a request using one skips it.
+    pub lacks: crate::snapshot::Lacks,
 }
 
 /// A speed factor in the coarse steps the control plane publishes (R2, P0 §7).
@@ -99,8 +104,14 @@ pub struct RouteQuery {
     pub now: UnixMillis,
 }
 
-/// Most slots a router tracks: 256 UIDs with 8 slots for each of 3 providers.
-pub const SLOTS_MAX: u32 = 256 * 8 * 3;
+/// Most slots a router tracks: 256 UIDs with 8 groups on each whitelisted provider, a slot per
+/// model (ADR 0028). Release one whitelists 6 providers; the old bound (3) was already short of it.
+pub const SLOTS_MAX: u32 = 256 * 8 * 8 * 4;
+const SLOTS_BY_PARTS: usize = 256 * 8 * crate::ids::PROVIDERS_SERVED_MAX * Model::ALL.len();
+crate::static_check!(
+    SLOTS_MAX as usize == SLOTS_BY_PARTS,
+    "UIDs x groups x whitelisted providers x models"
+);
 
 /// The limits a router runs every request under, as configured. Turned into
 /// [`AdmissionLimits`] once, at start-up, where every rule below is checked (G8).

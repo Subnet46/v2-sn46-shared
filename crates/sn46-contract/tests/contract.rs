@@ -168,14 +168,14 @@ fn a_lost_settlement_is_rebuilt_from_a_completion_page() {
     // Whatever the proxy reports, a lost attempt is paid at most for the envelope's prompt bound
     // and output limit.
     let liar = Completion {
-        usage: Some(HopUsage { prompt: u64::MAX, cached: 0, output: u64::MAX }),
+        usage: Some(HopUsage { prompt: u64::MAX, cached: 0, output: u64::MAX, reasoning: 0 }),
         own_output: u64::MAX,
         ..entry.clone()
     };
     let record = liar.recovered(Some(hotkey), &card, fast, UnixMillis::new(9)).unwrap();
     let bound = u64::from(sent.envelope.billing.prompt_bound);
     let ceiling = Tokens::uncached(bound, u64::from(sent.envelope.limit_tokens));
-    assert_eq!(record.fields().owed, card.owed(Provider::Surplus, fast, ceiling));
+    assert_eq!(record.fields().owed, card.owed(Provider::Surplus, fast, ceiling, 0));
 }
 
 #[test]

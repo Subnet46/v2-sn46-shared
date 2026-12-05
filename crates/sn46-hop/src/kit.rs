@@ -7,8 +7,8 @@ use sn46_types::attest::{Measurement, OsMeasurements};
 use sn46_types::ids::{Model, Provider, RateVersion, RouterInstance, UnixSecs};
 use sn46_types::request::ServingMode;
 use sn46_types::snapshot::{
-    Endpoint, Policy, PolicyId, ProxyEntry, RateEntry, Snapshot, SnapshotError, SnapshotParts,
-    WhitelistRow,
+    Endpoint, Lacks, Policy, PolicyId, ProxyEntry, RateEntry, Snapshot, SnapshotError,
+    SnapshotParts, WhitelistRow,
 };
 use sn46_types::trust::{
     Delegation, DelegationError, DelegationKind, PublicKey, RevocationError, RevocationList,
@@ -204,6 +204,8 @@ impl Kit {
                     mode: ServingMode::ThinkingOff,
                     body_limit_bytes: 10_000_000,
                     output_floor: 1,
+                    context_tokens: None,
+                    lacks: Lacks::NONE,
                 })
                 .collect(),
             excluded: Vec::new(),

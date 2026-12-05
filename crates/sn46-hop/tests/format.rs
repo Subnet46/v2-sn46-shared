@@ -3,19 +3,19 @@
 
 use sn46_hop::format::{
     Completion, CompletionStatus, CompletionsPage, CompletionsQuery, EnvelopeWord, FIRST,
-    FormatError, GroupNow, GroupRow, HopComment, HopUsage, Meta, QUERY_LEN, Refused, State,
-    hop_comment,
+    FormatError, GroupNow, GroupRow, HopComment, HopUsage, Meta, ModelRow, QUERY_LEN,
+    RUNWAY_FRESH_MS, Refused, State, hop_comment,
 };
 use sn46_log::trace::ProxyTimings;
 use sn46_types::ids::{
-    AttemptNo, CustomerId, Payee, Provider, RateVersion, RequestId, RouterInstance, Uid,
+    AttemptNo, CustomerId, Model, Payee, Provider, RateVersion, RequestId, RouterInstance, Uid,
 };
 use sn46_types::money::Funding;
 use sn46_types::upstream::Billing;
 
 fn meta() -> Meta {
     Meta {
-        usage: Some(HopUsage { prompt: 100, cached: 10, output: 20 }),
+        usage: Some(HopUsage { prompt: 100, cached: 10, output: 20, reasoning: 0 }),
         raw_model: Some("deepseek-ai/DeepSeek-V4.1-Flash".into()),
         complete: true,
         finish: Some("stop".into()),
@@ -81,6 +81,8 @@ fn refusals_round_trip_with_their_status() {
 #[test]
 fn state_checks_its_groups() {
     let row = GroupRow {
+        runway_at_ms: None,
+        runway_secs: None,
         id: 1,
         provider: Provider::Surplus,
         keys: 2,
@@ -88,16 +90,19 @@ fn state_checks_its_groups() {
         capacity: 8,
         in_flight: 1,
         closed_until_ms: 0,
+        models: Vec::new(),
     };
     let state = State {
+        reads_multimodel: false,
+        reads_reference: false,
         boot_id: 7,
         image_version: "0.1.0".into(),
         hotkey: None,
         revocation_version: 3,
-        groups: vec![row],
+        groups: vec![row.clone()],
     };
     assert_eq!(State::from_body(&state.to_body().unwrap()), Ok(state.clone()));
-    let twice = State { groups: vec![row, row], ..state.clone() };
+    let twice = State { groups: vec![row.clone(), row.clone()], ..state.clone() };
     assert_eq!(twice.to_body(), Err(FormatError::Range));
     let dead = State { groups: vec![GroupRow { keys_dead: 3, ..row }], ..state };
     assert_eq!(dead.to_body(), Err(FormatError::Range));
@@ -154,8 +159,8 @@ fn a_completions_page_round_trips_and_is_bounded() {
         let page = CompletionsPage { entries: vec![odd], next: None };
         assert_eq!(page.to_body(), Err(FormatError::Range), "{raw:?}");
     }
-    // The output limit is the envelope's: 1 to 65,536.
-    for limit_tokens in [0, 65_537] {
+    // The output limit is the envelope's: 1 to the largest model's, 131,072.
+    for limit_tokens in [0, 131_073] {
         let odd = Completion { limit_tokens, ..entry.clone() };
         let page = CompletionsPage { entries: vec![odd], next: None };
         assert_eq!(page.to_body(), Err(FormatError::Range));
@@ -170,6 +175,8 @@ fn a_state_with_too_many_groups_is_refused_before_the_duplicate_scan() {
     use sn46_types::ids::Provider;
     let groups = (0..=GROUPS_MAX)
         .map(|i| GroupRow {
+            runway_at_ms: None,
+            runway_secs: None,
             id: u16::try_from(i).unwrap(),
             provider: Provider::Surplus,
             keys: 1,
@@ -177,9 +184,12 @@ fn a_state_with_too_many_groups_is_refused_before_the_duplicate_scan() {
             capacity: 4,
             in_flight: 0,
             closed_until_ms: 0,
+            models: Vec::new(),
         })
         .collect();
     let state = State {
+        reads_multimodel: false,
+        reads_reference: false,
         boot_id: 1,
         image_version: "v".into(),
         hotkey: None,
@@ -187,4 +197,86 @@ fn a_state_with_too_many_groups_is_refused_before_the_duplicate_scan() {
         groups,
     };
     assert!(state.to_body().is_err(), "{} groups is one too many", GROUPS_MAX + 1);
+}
+
+#[test]
+fn a_runway_is_written_only_when_known_and_goes_stale_after_six_minutes() {
+    let mut row = GroupRow {
+        id: 1,
+        provider: Provider::Surplus,
+        keys: 2,
+        keys_dead: 0,
+        capacity: 8,
+        in_flight: 1,
+        closed_until_ms: 0,
+        runway_secs: None,
+        runway_at_ms: None,
+        models: Vec::new(),
+    };
+    // A proxy without a balance endpoint spells its rows as before: a router built before reads it.
+    let text = serde_json::to_string(&row).unwrap();
+    assert!(!text.contains("runway"), "{text}");
+    assert_eq!(serde_json::from_str::<GroupRow>(&text).unwrap(), row);
+    row.runway_secs = Some(900);
+    row.runway_at_ms = Some(1_000_000);
+    let back: GroupRow = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+    assert_eq!(back, row);
+    assert_eq!(row.fresh_runway(1_000_000 + RUNWAY_FRESH_MS), Some(900));
+    assert_eq!(row.fresh_runway(1_000_001 + RUNWAY_FRESH_MS), None, "stale is unknown");
+    row.runway_at_ms = None;
+    assert_eq!(row.fresh_runway(1_000_000), None, "a runway without a time is unknown");
+}
+
+/// A proxy that reads reference cards says so; an older one's state, without the field, reads
+/// as one that does not (ADR 0027).
+#[test]
+fn a_proxy_that_reads_reference_cards_says_so_and_silence_means_it_does_not() {
+    let old =
+        br#"{"boot_id":1,"image_version":"t","hotkey":null,"revocation_version":0,"groups":[]}"#;
+    let state = State::from_body(old).unwrap();
+    assert!(!state.reads_reference);
+    let new = State { reads_reference: true, ..state };
+    let body = new.to_body().unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("\"reads_reference\":true"));
+}
+
+#[test]
+fn a_group_lists_its_models_and_one_without_the_list_serves_the_launch_model() {
+    let old = r#"{"id":1,"provider":"surplus","keys":2,"keys_dead":0,"capacity":8,"in_flight":1,"closed_until_ms":0}"#;
+    let row: GroupRow = serde_json::from_str(old).unwrap();
+    let served = row.served();
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].model, Model::DeepSeekV41Flash);
+    assert_eq!((served[0].capacity, served[0].in_flight), (8, 1));
+    assert_eq!(
+        serde_json::to_string(&row).unwrap(),
+        old,
+        "a row without models reads back as before"
+    );
+    let kimi = ModelRow { model: Model::KimiK31Pro, capacity: 5, in_flight: 0, closed_until_ms: 0 };
+    let both = GroupRow { models: vec![served[0], kimi], ..row.clone() };
+    assert_eq!(both.served(), vec![served[0], kimi]);
+    let state = |groups| State {
+        reads_multimodel: true,
+        reads_reference: true,
+        boot_id: 1,
+        image_version: "v".into(),
+        hotkey: None,
+        revocation_version: 0,
+        groups,
+    };
+    let good = state(vec![both]);
+    assert_eq!(State::from_body(&good.to_body().unwrap()), Ok(good));
+    let twice = GroupRow { models: vec![kimi, kimi], ..row };
+    assert_eq!(state(vec![twice]).to_body(), Err(FormatError::Range), "a model listed twice");
+}
+
+#[test]
+fn hop_usage_carries_reasoning_and_spells_none_as_before() {
+    let plain = HopUsage { prompt: 10, cached: 0, output: 4, reasoning: 0 };
+    let text = serde_json::to_string(&plain).unwrap();
+    assert!(!text.contains("reasoning"), "{text}");
+    let thinking = HopUsage { reasoning: 3, ..plain };
+    let back: HopUsage = serde_json::from_str(&serde_json::to_string(&thinking).unwrap()).unwrap();
+    assert_eq!(back, thinking);
 }

@@ -93,6 +93,10 @@ pub struct AttemptFacts {
     /// when it chose the slot; `None` before control has one (a miner on probation). Sets the
     /// miner's bonus over its provider's cost (ADR 0003 addendum).
     pub speed: Option<crate::routing::SpeedStep>,
+    /// The router's count of the prompt a warm provider cache holds for this attempt (ADR 0027):
+    /// the messages through the last assistant turn, 0 on a first turn, a retry, a hedge, an
+    /// inexact count or a recovered completion. A reference card pays on it; others ignore it.
+    pub expected_cached: u64,
 }
 
 impl Settlement {
@@ -131,7 +135,8 @@ impl Settlement {
         // Our own keys (the house) are paid nothing: the cost is ours (P3).
         let pays = self.served.pays_miner() && self.attempt.payee != Payee::House;
         let (provider, speed) = (self.attempt.provider, self.attempt.speed);
-        let owed = if pays { rate.owed(provider, speed, tokens) } else { Amount::ZERO };
+        let expected = self.attempt.expected_cached;
+        let owed = if pays { rate.owed(provider, speed, tokens, expected) } else { Amount::ZERO };
         let settled = Settled { priced, charged, shortfall, owed, fresh: true };
         settled.debug_check(held);
         // The decisions, restated as checks.
@@ -235,6 +240,7 @@ mod tests {
     }
     fn settle(served: Served, held: u64, funding: Funding) -> (u64, u64, u64) {
         let facts = AttemptFacts {
+            expected_cached: 0,
             attempt: AttemptNo::FIRST,
             payee: Payee::Uid(Uid::new(3)),
             slot: Some(slot()),
@@ -252,6 +258,7 @@ mod tests {
     #[test]
     fn the_house_is_owed_nothing() {
         let house = AttemptFacts {
+            expected_cached: 0,
             attempt: AttemptNo::FIRST,
             payee: Payee::House,
             slot: None,

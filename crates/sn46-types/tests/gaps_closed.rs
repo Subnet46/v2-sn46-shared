@@ -18,10 +18,10 @@ fn an_output_limit_read_from_outside_obeys_its_range() {
         serde_json::from_str::<OutputLimit>(r#"{"tokens":4000000000,"defaulted":false}"#).is_err()
     );
     assert!(serde_json::from_str::<OutputLimit>(r#"{"tokens":0,"defaulted":false}"#).is_err());
-    assert!(serde_json::from_str::<OutputLimit>(r#"{"tokens":65537,"defaulted":true}"#).is_err());
-    let limit: OutputLimit = serde_json::from_str(r#"{"tokens":65536,"defaulted":true}"#).unwrap();
-    assert_eq!((limit.tokens(), limit.defaulted()), (65_536, true));
-    assert_eq!(serde_json::to_string(&limit).unwrap(), r#"{"tokens":65536,"defaulted":true}"#);
+    assert!(serde_json::from_str::<OutputLimit>(r#"{"tokens":131073,"defaulted":true}"#).is_err());
+    let limit: OutputLimit = serde_json::from_str(r#"{"tokens":131072,"defaulted":true}"#).unwrap();
+    assert_eq!((limit.tokens(), limit.defaulted()), (131_072, true));
+    assert_eq!(serde_json::to_string(&limit).unwrap(), r#"{"tokens":131072,"defaulted":true}"#);
     assert!(OutputLimit::new(1, false).is_ok());
     assert!(OutputLimit::new(0, false).is_err());
 }
@@ -35,7 +35,7 @@ fn an_envelope_with_an_impossible_output_limit_does_not_decode() {
     bytes[111] = 1; // prompt bound
     bytes[116] = 1; // cash
     for (limit, ok) in
-        [(0u32, false), (1, true), (65_536, true), (65_537, false), (u32::MAX, false)]
+        [(0u32, false), (1, true), (131_072, true), (131_073, false), (u32::MAX, false)]
     {
         bytes[8..12].copy_from_slice(&limit.to_be_bytes());
         let decoded = Envelope::from_bytes(&bytes);

@@ -407,8 +407,15 @@ fn text_lengths_count_characters_once() {
     assert_eq!(classify(escaped.as_bytes()).visible_chars, 6);
     let alias_only = r#"{"choices":[{"delta":{"reasoning":"abcd"}}]}"#;
     assert_eq!(classify(alias_only.as_bytes()).reasoning_chars, 4);
+    assert_eq!(classify(alias_only.as_bytes()).reasoning_content_chars, 0);
     let null_main = r#"{"choices":[{"delta":{"reasoning_content":null,"reasoning":"abcd"}}]}"#;
     assert_eq!(classify(null_main.as_bytes()).reasoning_chars, 4);
+    assert_eq!(
+        classify(null_main.as_bytes()).reasoning_content_chars,
+        0,
+        "only the alias had text"
+    );
+    assert_eq!(classify(data.as_bytes()).reasoning_content_chars, 3);
     let two_choices =
         r#"{"choices":[{"delta":{"content":"ab"}},{"delta":{"content":"cde","reasoning":"f"}}]}"#;
     let verdict = classify(two_choices.as_bytes());

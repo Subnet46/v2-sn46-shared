@@ -14,14 +14,14 @@ use std::ops::Range;
 use memchr::{memchr, memchr2};
 
 /// Largest event accepted unless the caller states another limit. The largest honest event is a
-/// whole answer in one event: `OutputLimit::MAX` (65,536) tokens, at most about 16 bytes each
+/// whole answer in one event: `OutputLimit::MAX` (131,072) tokens, at most about 16 bytes each
 /// when every character is a `\uXXXX` escape, three times over where a provider repeats the text
-/// (`reasoning_content`, `reasoning`, `reasoning_details`): 3 MiB. Recorded streams are 230 to 420
+/// (`reasoning_content`, `reasoning`, `reasoning_details`): 6 MiB. Recorded streams are 230 to 420
 /// bytes per event.
-pub const EVENT_BYTES_MAX: usize = 4 * 1024 * 1024;
+pub const EVENT_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 sn46_types::static_check!(
-    EVENT_BYTES_MAX >= 3 * 16 * 65_536,
+    EVENT_BYTES_MAX >= 3 * 16 * sn46_types::request::OutputLimit::MAX as usize,
     "a whole answer in one event, escaped and repeated three times, fits"
 );
 
