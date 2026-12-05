@@ -1,0 +1,26 @@
+# Generated from sn46-log's event declarations for module "updater". Do not edit:
+# change the events and regenerate (the test `catalogue_is_up_to_date` checks this file).
+
+[[rule]]
+starts = "update installed"
+field = "event=UpdateInstalled"
+class = "ignore"
+
+[[rule]]
+starts = "update rolled back"
+field = "event=UpdateRolledBack"
+class = "serious"
+severity = "warning"
+check = "update_rolled_back"
+
+[[rule]]
+starts = "update refused"
+field = "event=UpdateRefused"
+class = "serious"
+severity = "warning"
+check = "update_refused"
+
+[[rule]]
+starts = "update deferred"
+field = "event=UpdateDeferred"
+class = "ignore"

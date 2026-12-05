@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AttemptNo, Provider, RequestId, SlotId};
-use crate::money::{Hold, Settled};
+use crate::ids::{AttemptNo, Payee, Provider, RequestId, SlotId};
+use crate::money::{HeldTerms, Settled};
 use crate::units::{Amount, CountSource, Tokens};
 
 /// Whose failure broke a stream after output had begun.
@@ -64,51 +64,79 @@ impl Served {
     }
 }
 
-/// Everything needed to close a served request, with the hold it closes inside it. Building one
-/// consumes the [`Hold`]; [`crate::money::Wallets::settle`] consumes the settlement. Written with
-/// the charge, the usage row and the miner's claim in ONE transaction (experiment D).
+/// Everything needed to close a served request, with the terms of the hold it closes. The wallet
+/// builds one by consuming its hold, and consumes it again when it settles. Written with the
+/// charge, the usage row and the miner's claim in ONE transaction (experiment D).
 ///
 /// A request that never produced output is not a settlement: its hold is released.
 #[derive(Debug)]
 pub struct Settlement {
-    hold: Hold,
-    slot: SlotId,
-    provider: Provider,
+    terms: HeldTerms,
+    attempt: AttemptFacts,
     served: Served,
 }
 
+/// What the settlement record needs to know about the attempt that served (P0 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptFacts {
+    pub attempt: AttemptNo,
+    pub payee: Payee,
+    /// `None` exactly when the payee is the house.
+    pub slot: Option<SlotId>,
+    pub group: u16,
+    pub provider: Provider,
+    /// From the proxy's report; 0 when it sent none.
+    pub ttft_ms: u32,
+    pub tokens_per_sec: u32,
+    pub hedge: crate::record::HedgeRole,
+    /// The speed factor control published for this miner and provider, as the router held it
+    /// when it chose the slot; `None` before control has one (a miner on probation). Sets the
+    /// miner's bonus over its provider's cost (ADR 0003 addendum).
+    pub speed: Option<crate::routing::SpeedStep>,
+    /// The router's count of the prompt a warm provider cache holds for this attempt (ADR 0027):
+    /// the messages through the last assistant turn, 0 on a first turn, a retry, a hedge, an
+    /// inexact count or a recovered completion. A reference card pays on it; others ignore it.
+    pub expected_cached: u64,
+}
+
 impl Settlement {
-    pub fn new(hold: Hold, slot: SlotId, provider: Provider, served: Served) -> Self {
-        Self { hold, slot, provider, served }
+    /// Built by the wallet from the hold it consumes. A settlement for terms the wallet never held
+    /// is refused there as not its own (rule R3).
+    pub fn new(terms: HeldTerms, attempt: AttemptFacts, served: Served) -> Self {
+        debug_assert_eq!(attempt.slot.is_none(), attempt.payee == Payee::House);
+        Self { terms, attempt, served }
     }
-    pub const fn hold(&self) -> &Hold {
-        &self.hold
+    pub const fn terms(&self) -> &HeldTerms {
+        &self.terms
     }
     pub const fn request(&self) -> RequestId {
-        self.hold.request()
+        self.terms.request()
     }
-    pub const fn slot(&self) -> SlotId {
-        self.slot
+    pub const fn attempt(&self) -> &AttemptFacts {
+        &self.attempt
     }
     pub const fn provider(&self) -> Provider {
-        self.provider
+        self.attempt.provider
     }
     pub const fn served(&self) -> &Served {
         &self.served
     }
 
-    /// The whole money rule in one place, pure, so every `Wallets` implementation computes the same
+    /// The whole money rule in one place, pure, so every wallet computes the same
     /// numbers.
     pub fn compute(&self) -> Settled {
         let (tokens, _) = self.served.billed();
-        let rate = self.hold.rate();
-        let held = self.hold.amount();
+        let rate = self.terms.rate();
+        let held = self.terms.amount();
         let priced =
             if self.served.charges_customer() { rate.price().priced(tokens) } else { Amount::ZERO };
         let charged = priced.min(held);
         let shortfall = priced.checked_sub(charged).unwrap_or(Amount::ZERO);
-        let owed =
-            if self.served.pays_miner() { rate.payout().priced(tokens) } else { Amount::ZERO };
+        // Our own keys (the house) are paid nothing: the cost is ours (P3).
+        let pays = self.served.pays_miner() && self.attempt.payee != Payee::House;
+        let (provider, speed) = (self.attempt.provider, self.attempt.speed);
+        let expected = self.attempt.expected_cached;
+        let owed = if pays { rate.owed(provider, speed, tokens, expected) } else { Amount::ZERO };
         let settled = Settled { priced, charged, shortfall, owed, fresh: true };
         settled.debug_check(held);
         // The decisions, restated as checks.
@@ -122,9 +150,7 @@ impl Settlement {
                 "a miner is not paid for a stream it broke"
             );
         }
-        if self.served.charges_customer() {
-            debug_assert!(owed.units() <= priced.units(), "payout rate never exceeds the price");
-        }
+        debug_assert!(owed <= rate.owed_ceiling(tokens), "within the card's ceiling");
         settled
     }
 }
@@ -148,14 +174,23 @@ pub enum AttemptFailure {
     /// The customer's request is at fault (a 4xx such as 413). Passed on; the slot is not blamed;
     /// no retry.
     ClientFault { status: u16 },
+    /// Broken on our side before output (the router's own fault). Not the slot's doing; the next
+    /// slot may be tried (G5).
+    ByRouter,
+    /// We dropped the attempt: the customer left, or we shut down. Not the slot's doing; nothing
+    /// is retried (G5).
+    Abandoned,
+    /// Output had begun, then the miner's side broke the stream. Blamed; never retried, since
+    /// nothing is retried after output.
+    BrokeStream,
 }
 
 impl AttemptFailure {
     pub const fn try_next_slot(&self) -> bool {
-        !matches!(self, Self::ClientFault { .. })
+        !matches!(self, Self::ClientFault { .. } | Self::Abandoned | Self::BrokeStream)
     }
     pub const fn blames_slot(&self) -> bool {
-        !matches!(self, Self::ClientFault { .. })
+        !matches!(self, Self::ClientFault { .. } | Self::ByRouter | Self::Abandoned)
     }
 }
 
@@ -174,13 +209,13 @@ pub struct AttemptRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{CustomerId, Hotkey, KeyId, Model, RateVersion, SlotNo};
+    use crate::ids::{CustomerId, Hotkey, KeyId, Model, RateVersion, SlotNo, Uid};
     use crate::money::Funding;
     use crate::request::Caller;
     use crate::units::{PerToken, TokenCounts};
     use crate::units::{Rate, RateCard, Units};
 
-    fn hold(amount: u64, funding: Funding) -> Hold {
+    fn hold(amount: u64, funding: Funding) -> HeldTerms {
         let card = RateCard::new(
             RateVersion::new(1),
             Model::DeepSeekV41Flash,
@@ -188,7 +223,7 @@ mod tests {
             Rate::new(PerToken { prompt: 3_000, cached: 60, completion: 12_000 }).unwrap(),
         )
         .unwrap();
-        Hold::issued_by_wallet(
+        HeldTerms::new(
             RequestId::from_random(9),
             Caller { customer: CustomerId::new(1), key: KeyId::new(1) },
             Amount::new(Units::new(amount)),
@@ -204,8 +239,40 @@ mod tests {
             .unwrap()
     }
     fn settle(served: Served, held: u64, funding: Funding) -> (u64, u64, u64) {
-        let s = Settlement::new(hold(held, funding), slot(), Provider::DeepInfra, served).compute();
+        let facts = AttemptFacts {
+            expected_cached: 0,
+            attempt: AttemptNo::FIRST,
+            payee: Payee::Uid(Uid::new(3)),
+            slot: Some(slot()),
+            group: 1,
+            provider: Provider::DeepInfra,
+            ttft_ms: 0,
+            tokens_per_sec: 0,
+            hedge: crate::record::HedgeRole::None,
+            speed: None,
+        };
+        let s = Settlement::new(hold(held, funding), facts, served).compute();
         (s.charged.units().get(), s.owed.units().get(), s.shortfall.units().get())
+    }
+
+    #[test]
+    fn the_house_is_owed_nothing() {
+        let house = AttemptFacts {
+            expected_cached: 0,
+            attempt: AttemptNo::FIRST,
+            payee: Payee::House,
+            slot: None,
+            group: 1,
+            provider: Provider::DeepInfra,
+            ttft_ms: 0,
+            tokens_per_sec: 0,
+            hedge: crate::record::HedgeRole::None,
+            speed: None,
+        };
+        let served = Served::Completed { provider: t(1_000, 500), ours: None };
+        let s = Settlement::new(hold(1_000_000_000, Funding::Cash), house, served).compute();
+        assert_eq!(s.owed, Amount::ZERO);
+        assert_eq!(s.charged.units().get(), 1_000 * 3_300 + 500 * 13_200, "the customer pays");
     }
 
     #[test]
@@ -268,5 +335,12 @@ mod tests {
         assert!(AttemptFailure::IdentityChanged.try_next_slot());
         assert!(!AttemptFailure::ClientFault { status: 413 }.try_next_slot());
         assert!(!AttemptFailure::ClientFault { status: 413 }.blames_slot());
+        assert!(
+            AttemptFailure::ByRouter.try_next_slot() && !AttemptFailure::ByRouter.blames_slot()
+        );
+        assert!(!AttemptFailure::Abandoned.try_next_slot());
+        assert!(!AttemptFailure::Abandoned.blames_slot());
+        assert!(AttemptFailure::BrokeStream.blames_slot());
+        assert!(!AttemptFailure::BrokeStream.try_next_slot());
     }
 }

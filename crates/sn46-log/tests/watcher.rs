@@ -128,6 +128,7 @@ fn trace() -> Trace {
         ended_micros: 17_001_960,
         failure: Some(AttemptFailure::Timeout),
         reused_connection: true,
+        hedge: false,
         proxy: None,
     });
     t.attempt(AttemptMark {
@@ -138,6 +139,7 @@ fn trace() -> Trace {
         ended_micros: 17_432_100,
         failure: None,
         reused_connection: false,
+        hedge: true,
         proxy: Some(ProxyTimings {
             verified_micros: 120,
             connected_micros: 38_000,
@@ -145,6 +147,8 @@ fn trace() -> Trace {
             first_token_micros: 429_000,
             provider_status: 200,
             reused_connection: false,
+            ttft_ms: 429,
+            tokens_per_sec: 88,
         }),
     });
     t
@@ -172,6 +176,52 @@ fn a_line_is_what_the_watcher_expects() {
     let (level, message, fields) = parse_text(&l);
     assert_eq!((level.as_str(), message.as_str()), ("WARN", "slot cooled down"));
     assert!(fields.starts_with("event=SlotCooled slot="));
+}
+
+/// Issue 07: an attempt's upload ending early is one line with the claimed ids, the body bytes
+/// read and the time since arrival; ids the header did not carry are `-`.
+#[test]
+fn an_attempt_ending_during_its_upload_is_one_line_with_its_bytes_and_time() {
+    let ids = (Opt(Some(rid())), Opt(Some(AttemptNo::FIRST)), Opt(Some(SlotNo::new(3).unwrap())));
+    let cancelled = ProxyEvent::AttemptCancelled {
+        rid: ids.0,
+        attempt: ids.1,
+        slot: ids.2,
+        stage: "upload",
+        bytes: 1_048_576,
+        elapsed_ms: 4_200,
+    };
+    let l = line(&cancelled);
+    assert!(
+        l.ends_with(&format!(
+            "INFO sn46_proxy: attempt cancelled by the router event=AttemptCancelled rid={} \
+             attempt=1 slot=3 stage=upload bytes=1048576 elapsed_ms=4200",
+            rid()
+        )),
+        "{l}"
+    );
+    let timed_out = ProxyEvent::UploadTimedOut {
+        rid: Opt(None),
+        attempt: Opt(None),
+        slot: Opt(None),
+        bytes: 7,
+        elapsed_ms: 60_000,
+    };
+    assert!(line(&timed_out).ends_with(
+        "WARN sn46_proxy: attempt upload deadline passed event=UploadTimedOut rid=- attempt=- \
+         slot=- bytes=7 elapsed_ms=60000"
+    ));
+    let failed = ProxyEvent::BodyReadFailed {
+        rid: ids.0,
+        attempt: ids.1,
+        slot: ids.2,
+        bytes: 0,
+        elapsed_ms: 3,
+        why: "connection_lost",
+    };
+    let (level, message, fields) = parse_text(&line(&failed));
+    assert_eq!((level.as_str(), message.as_str()), ("WARN", "attempt body read failed"));
+    assert!(fields.ends_with("bytes=0 elapsed_ms=3 why=connection_lost"), "{fields}");
 }
 
 #[test]
@@ -213,7 +263,7 @@ fn every_declared_event_is_well_formed_and_is_one_template() {
 
 #[test]
 fn the_generated_catalogue_classifies_every_event_as_declared() {
-    for module in ["router", "signer", "proxy"] {
+    for module in sn46_log::events::MODULES.iter().copied() {
         let text = catalogue::toml(module, ALL);
         let file: RuleFile = toml::from_str(&text)
             .unwrap_or_else(|e| panic!("{module}: the watcher would not load this: {e}\n{text}"));
@@ -249,7 +299,7 @@ fn the_generated_catalogue_classifies_every_event_as_declared() {
 #[test]
 fn catalogue_is_up_to_date() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalogue");
-    for module in ["router", "signer", "proxy"] {
+    for module in sn46_log::events::MODULES.iter().copied() {
         let want = catalogue::toml(module, ALL);
         let path = dir.join(format!("{module}.toml"));
         if std::env::var("UPDATE_CATALOGUE").is_ok() {
@@ -318,6 +368,7 @@ fn field_values_are_single_tokens_and_outside_text_is_made_safe() {
 #[test]
 fn the_access_line_keeps_the_relay_prefix_relay_usage_reads() {
     let a = Access {
+        expected_cached: None,
         at: AT,
         status: 200,
         seconds: 2.3456,
@@ -348,13 +399,14 @@ fn the_access_line_keeps_the_relay_prefix_relay_usage_reads() {
         max_tokens: 64,
         funding: Some("cash"),
         build: "v2.0.1+abc1234",
+        hedge: sn46_log::access::Hedge::HedgeWon,
         trace: trace(),
     };
     let mut l = String::new();
     a.line(&mut l);
     assert_eq!(
         l,
-        "2026-11-19T19:48:04.123Z 200 2.346 ttfb=0.432 up=200 in=153 out=9001 k=1 pt=120 ct=8 \"POST /v1/chat/completions\" via=cheaperinference rid=req_123456789abcdef01122334455667788 copies=2 won=- end=completed served=1 hdr=0.432 reason=- slot=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3 cached=100 charged=178200 owed=162000 counted=provider reasoning=0 our_pt=119 our_ct=8 body=deadbeef stream=1 max=64 funding=cash build=v2.0.1+abc1234 t_body=180 t_auth=195 t_parse=240 t_hold=1900 t_route=1950 t_first=432100 t_last=2345600 t_settle=- ev=210 gap=91000 usable=8 skipped=1 load=412 a1=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3/deepinfra/1960/-/17001960/timeout/warm a2=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3/cheaperinference/17001990/17400000/17432100/ok/cold/p:120:38000:390000:429000:200:cold"
+        "2026-11-19T19:48:04.123Z 200 2.346 ttfb=0.432 up=200 in=153 out=9001 k=1 pt=120 ct=8 \"POST /v1/chat/completions\" via=cheaperinference rid=req_123456789abcdef01122334455667788 copies=2 won=- end=completed served=1 hdr=0.432 reason=- slot=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3 cached=100 charged=178200 owed=162000 counted=provider reasoning=0 our_pt=119 our_ct=8 body=deadbeef stream=1 max=64 funding=cash build=v2.0.1+abc1234 hedge=hedge exp_cached=- t_body=180 t_auth=195 t_parse=240 t_hold=1900 t_route=1950 t_first=432100 t_last=2345600 t_settle=- ev=210 gap=91000 usable=8 skipped=1 load=412 a1=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3/deepinfra/1960/-/17001960/timeout/warm a2=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY#3/cheaperinference/17001990/17400000/17432100/ok/cold/hedge/p:120:38000:390000:429000:200:cold:429:88"
     );
     // relay-usage's one regex: k, pt, ct and the request stay adjacent and in order
     let usage =
@@ -381,12 +433,13 @@ fn the_access_line_keeps_the_relay_prefix_relay_usage_reads() {
         our_prompt: None,
         our_completion: None,
         funding: None,
+        hedge: sn46_log::access::Hedge::None,
         trace: Trace::default(),
         ..a
     };
     let mut l = String::new();
     refused.line(&mut l);
-    assert!(l.contains(" ttfb=- up=- ") && l.contains(" pt= ct= ") && l.contains(" reason=overloaded_customer slot=- cached=- charged=- owed=- counted=- reasoning=- our_pt=- our_ct=- body=deadbeef stream=1 max=64 funding=- build=v2.0.1+abc1234 t_body=- t_auth=- t_parse=- t_hold=- t_route=- t_first=- t_last=- t_settle=- ev=0 gap=0 usable=0 skipped=0 load=0"), "{l}");
+    assert!(l.contains(" ttfb=- up=- ") && l.contains(" pt= ct= ") && l.contains(" reason=overloaded_customer slot=- cached=- charged=- owed=- counted=- reasoning=- our_pt=- our_ct=- body=deadbeef stream=1 max=64 funding=- build=v2.0.1+abc1234 hedge=- exp_cached=- t_body=- t_auth=- t_parse=- t_hold=- t_route=- t_first=- t_last=- t_settle=- ev=0 gap=0 usable=0 skipped=0 load=0"), "{l}");
     assert!(l.ends_with("load=0"), "no attempts, no attempt fields: {l}");
 }
 
@@ -468,4 +521,25 @@ fn a_full_queue_drops_and_counts_instead_of_blocking() {
     );
     assert!(log.take_dropped() >= 190);
     assert_eq!(log.take_dropped(), 0);
+}
+
+#[test]
+fn trace_attempts_are_kept_in_the_order_they_started() {
+    // A hedge's race can end the later attempt first (ADR 0014): the line still lists a1 first.
+    let mark = |started_micros, hedge| AttemptMark {
+        slot: slot(),
+        provider: Provider::DeepInfra,
+        started_micros,
+        headers_micros: None,
+        ended_micros: 9_000_000,
+        failure: None,
+        reused_connection: false,
+        hedge,
+        proxy: None,
+    };
+    let mut t = Trace::default();
+    t.attempt(mark(5_000_000, true));
+    t.attempt(mark(1_000, false));
+    let starts: Vec<u32> = t.attempts().map(|a| a.started_micros).collect();
+    assert_eq!(starts, [1_000, 5_000_000]);
 }

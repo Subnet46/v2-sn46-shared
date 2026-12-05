@@ -22,6 +22,12 @@ field = "event=TableSwapped"
 class = "ignore"
 
 [[rule]]
+starts = "slot refused by the table"
+field = "event=SlotRefused"
+class = "routine"
+floor = 1
+
+[[rule]]
 starts = "configuration changed"
 field = "event=ConfigChanged"
 class = "routine"
@@ -186,65 +192,137 @@ severity = "warning"
 check = "log_dropped"
 
 [[rule]]
-starts = "control heartbeat"
-field = "event=ControlHeartbeat"
-class = "ignore"
-
-[[rule]]
-starts = "canary ran"
-field = "event=Canary"
-class = "ignore"
-
-[[rule]]
-starts = "canary failed"
-field = "event=CanaryFailed"
+starts = "customer went away before output"
+field = "event=CustomerGone"
 class = "routine"
-floor = 20
+floor = 600
 
 [[rule]]
-starts = "proxy attested"
-field = "event=Attested"
-class = "ignore"
-
-[[rule]]
-starts = "proxy failed attestation"
-field = "event=AttestationFailed"
+starts = "request ended while its hold was being taken"
+field = "event=HoldAbandoned"
 class = "routine"
-floor = 20
+floor = 5
 
 [[rule]]
-starts = "proxy identity changed"
-field = "event=IdentityChanged"
-class = "routine"
-floor = 40
-
-[[rule]]
-starts = "attestation collateral is stale"
-field = "event=CollateralStale"
+starts = "stray hold released"
+field = "event=StrayHold"
 class = "serious"
 severity = "warning"
-check = "attestation_collateral"
+check = "stray_hold"
 
 [[rule]]
-starts = "miner registered"
-field = "event=Registered"
+starts = "provider reported impossible token counts"
+field = "event=ImpossibleUsage"
+class = "routine"
+floor = 10
+
+[[rule]]
+starts = "complete answer with no bytes"
+field = "event=EmptyAnswer"
+class = "routine"
+floor = 10
+
+[[rule]]
+starts = "too much sent before the first token"
+field = "event=PendingOverflow"
+class = "routine"
+floor = 10
+
+[[rule]]
+starts = "stream longer than any answer"
+field = "event=AnswerTooLong"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "stream longer than the longest allowed"
+field = "event=StreamTooLong"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "unreadable event dropped"
+field = "event=UnreadableDropped"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "request id settled twice"
+field = "event=SettledTwice"
+class = "serious"
+severity = "critical"
+check = "settled_twice"
+
+[[rule]]
+starts = "settlement differs from the computed one"
+field = "event=SettleMismatch"
+class = "serious"
+severity = "critical"
+check = "settle_mismatch"
+
+[[rule]]
+starts = "request ended before the wallet answered"
+field = "event=CloseUnconfirmed"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "answer delivered without a report"
+field = "event=ReportMissing"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "hedge sent"
+field = "event=HedgeFired"
+class = "routine"
+floor = 600
+
+[[rule]]
+starts = "hedge lost and paid by us"
+field = "event=HedgeLost"
+class = "routine"
+floor = 600
+
+[[rule]]
+starts = "settlement recovered from a proxy"
+field = "event=SettlementRecovered"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "control snapshot is stale"
+field = "event=SnapshotStale"
+class = "serious"
+severity = "warning"
+check = "snapshot_stale"
+
+[[rule]]
+starts = "control snapshot applied"
+field = "event=SnapshotApplied"
 class = "ignore"
 
 [[rule]]
-starts = "registration refused"
-field = "event=RegistrationRefused"
-class = "routine"
-floor = 60
+starts = "proxy attached"
+field = "event=ProxyAttached"
+class = "ignore"
 
 [[rule]]
-starts = "slot rejected at probe"
-field = "event=SlotRejected"
+starts = "proxy detached"
+field = "event=ProxyDetached"
 class = "routine"
-floor = 60
+floor = 20
 
 [[rule]]
-starts = "payee hotkey belongs to the owner coldkey"
-field = "event=PayeeOwnedByOwner"
+starts = "router delegation expires soon"
+field = "event=DelegationExpiring"
+class = "serious"
+severity = "warning"
+check = "delegation_expiry"
+
+[[rule]]
+starts = "assertion failed in the canary build"
+field = "event=CanaryAssert"
 class = "serious"
 severity = "critical"
-check = "payee_ownership"
+check = "canary_assert"

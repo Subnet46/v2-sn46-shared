@@ -1,0 +1,22 @@
+# Generated from sn46-log's event declarations for module "ledger". Do not edit:
+# change the events and regenerate (the test `catalogue_is_up_to_date` checks this file).
+
+[[rule]]
+starts = "lease stranded on a dead router"
+field = "event=LeaseStranded"
+class = "serious"
+severity = "warning"
+check = "lease_stranded"
+
+[[rule]]
+starts = "dead router leases reclaimed"
+field = "event=SweepReclaimed"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "wallet differs from its journal"
+field = "event=ReconcileMismatch"
+class = "serious"
+severity = "critical"
+check = "reconcile"

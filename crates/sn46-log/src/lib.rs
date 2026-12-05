@@ -1,4 +1,4 @@
-//! DRAFT for review: logging for every SN46 v2 service.
+//! Logging for every SN46 v2 service.
 //!
 //! The watcher (`sn46-watcher`) reads every line of every service from the journal, groups lines by
 //! message, and classifies them with a per-module catalogue: serious lines alert at once, routine

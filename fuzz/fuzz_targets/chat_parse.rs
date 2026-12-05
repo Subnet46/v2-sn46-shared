@@ -2,8 +2,6 @@
 //! accepted, and read the same way, by a plain strict JSON parser: a router and a provider that
 //! disagree about what a request says is a security hole.
 #![no_main]
-use std::num::NonZeroU32;
-
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use sn46_types::ids::{CustomerId, KeyId, RequestId};
@@ -11,9 +9,8 @@ use sn46_types::request::{Admitted, Caller, OutputLimit};
 
 fuzz_target!(|data: &[u8]| {
     let caller = Caller { customer: CustomerId::new(1), key: KeyId::new(1) };
-    let default = NonZeroU32::new(4_096).unwrap();
     let Ok(admitted) =
-        Admitted::parse(RequestId::from_random(1), caller, Bytes::copy_from_slice(data), default)
+        Admitted::parse(RequestId::from_random(1), caller, Bytes::copy_from_slice(data))
     else {
         return;
     };
@@ -30,7 +27,11 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(object.get("model").and_then(|m| m.as_str()).is_some(), true);
     assert_eq!(object.get("stream").and_then(|s| s.as_bool()).unwrap_or(false), admitted.stream());
     assert!(object.get("messages").and_then(|m| m.as_array()).is_some_and(|m| !m.is_empty()));
-    assert!((1..=OutputLimit::MAX).contains(&admitted.limit().tokens()));
+    assert!((1..=admitted.model().output_max()).contains(&admitted.limit().tokens()));
+    assert!(admitted.model().output_max() <= OutputLimit::MAX);
+    if admitted.limit().defaulted() {
+        assert_eq!(admitted.limit().tokens(), admitted.model().output_default());
+    }
     if !admitted.limit().defaulted() {
         let stated = object
             .get("max_tokens")
@@ -42,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(admitted.body().as_ref(), data);
     // Same request, same affinity: routing must be deterministic.
     let again =
-        Admitted::parse(RequestId::from_random(2), caller, Bytes::copy_from_slice(data), default)
+        Admitted::parse(RequestId::from_random(2), caller, Bytes::copy_from_slice(data))
             .unwrap();
     assert_eq!(admitted.affinity(), again.affinity());
     let bound = admitted.bound(u64::MAX, OutputLimit::MAX);

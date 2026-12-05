@@ -83,3 +83,45 @@ starts = "chain unavailable"
 field = "event=ChainUnavailable"
 class = "routine"
 floor = 20
+
+[[rule]]
+starts = "chain checks mode"
+field = "event=ChainChecks"
+class = "ignore"
+
+[[rule]]
+starts = "burn row restored"
+field = "event=BurnRowRestored"
+class = "serious"
+severity = "warning"
+check = "burn_restored"
+
+[[rule]]
+starts = "row read back differs from the row sent"
+field = "event=ReadBackMismatch"
+class = "serious"
+severity = "critical"
+check = "read_back"
+
+[[rule]]
+starts = "dust written off"
+field = "event=DustWrittenOff"
+class = "routine"
+floor = 600
+
+[[rule]]
+starts = "chain credited more than claimed"
+field = "event=ExcessCredit"
+class = "serious"
+severity = "warning"
+check = "excess_credit"
+
+[[rule]]
+starts = "watchdog heartbeat"
+field = "event=SecondSubmitterHeartbeat"
+class = "ignore"
+
+[[rule]]
+starts = "epoch watermark recorded"
+field = "event=WatermarkRecorded"
+class = "ignore"

@@ -1,0 +1,39 @@
+[package]
+name = "sn46-hop"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "What both ends of the router-proxy hop agree on: the envelope check, the replay cache, SSE events, the hop comments and refusal bodies, and the one crypto provider."
+
+[features]
+# Dev builds only: the throwaway trust kit and the `sn46-devkeys` tool. Release builds refuse it.
+dev = ["sn46-types/dev"]
+
+[[bin]]
+name = "sn46-devkeys"
+required-features = ["dev"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# The one crypto provider (ADR 0020): ed25519 and SHA-256.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+# Chunks arrive and leave as `Bytes`.
+bytes = "1"
+# Line ends and string ends are found with SIMD (experiment M: the splitter and the string scan).
+memchr = "2"
+# One SIMD UTF-8 check per event instead of one per string (experiment M1, M7).
+simdutf8 = "0.1"
+# The proxy timings inside `sn46-meta`.
+sn46-log = { path = "../sn46-log" }
+sn46-types = { path = "../sn46-types" }
+# The hop's JSON bodies: derived, strict (deny_unknown_fields, required options).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+# Itself with `dev`: the integration tests drive the test-only accept path and the trust kit.
+sn46-hop = { path = ".", features = ["dev"] }
+serde_json = { version = "1", features = ["raw_value"] }

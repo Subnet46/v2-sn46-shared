@@ -35,3 +35,60 @@ starts = "provider stream cut"
 field = "event=ProviderCut"
 class = "routine"
 floor = 60
+
+[[rule]]
+starts = "completion memory evicted entries"
+field = "event=CompletionEvicted"
+class = "routine"
+floor = 5
+
+[[rule]]
+starts = "keys merged into one group"
+field = "event=GroupLearned"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "group capacity changed"
+field = "event=GroupCapacityChanged"
+class = "ignore"
+
+[[rule]]
+starts = "revocation list applied"
+field = "event=RevocationApplied"
+class = "ignore"
+
+[[rule]]
+starts = "key account runway low"
+field = "event=RunwayLow"
+class = "routine"
+floor = 300
+
+[[rule]]
+starts = "key balance unread"
+field = "event=BalanceUnread"
+class = "routine"
+floor = 600
+
+[[rule]]
+starts = "provider key closed"
+field = "event=KeyClosed"
+class = "routine"
+floor = 30
+
+[[rule]]
+starts = "attempt upload deadline passed"
+field = "event=UploadTimedOut"
+class = "routine"
+floor = 30
+
+[[rule]]
+starts = "attempt body read failed"
+field = "event=BodyReadFailed"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "attempt cancelled by the router"
+field = "event=AttemptCancelled"
+class = "ignore"
