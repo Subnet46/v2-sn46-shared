@@ -380,13 +380,14 @@ impl Model {
         }
     }
 
-    /// Prompt tokens per millisecond the model's slowest provider reads before its first token:
-    /// DeepSeek 2 ms per 1,000 tokens until the load phase measures its median (P3); the thinking
-    /// models the slowest prefill of the probe of 4 Dec (Surplus GLM 3.5, RedPill Kimi 3.1,
-    /// Cheaper Inference Qwen 4.2 tokens per ms at 48,000 to 93,000 tokens) with margin.
+    /// Prompt tokens per millisecond the model's slowest provider reads before its first token,
+    /// with nothing cached: DeepSeek the slowest cold prefill of the production load test of 6 Dec
+    /// (220,000-token prompts started in 15 to 23 s, 10 to 14 tokens per ms); the thinking models
+    /// the slowest prefill of the probe of 4 Dec (Surplus GLM 3.5, RedPill Kimi 3.1, Cheaper
+    /// Inference Qwen 4.2 tokens per ms at 48,000 to 93,000 tokens) with margin.
     pub const fn prefill_tokens_per_ms(self) -> u64 {
         match self {
-            Self::DeepSeekV41Flash => 500,
+            Self::DeepSeekV41Flash => 10,
             Self::Glm53Flash | Self::KimiK31Pro | Self::Qwen38_27b => 2,
         }
     }
@@ -400,6 +401,18 @@ impl Model {
             Some(ms) => ms,
             None => 0,
         }
+    }
+}
+
+/// The first-token wait a provider with room needs beyond reading the prompt: a first token later
+/// than this plus [`Model::prefill_ms`] of the uncached prompt means the provider queued the call.
+pub const SLOW_FIRST_TOKEN_BASE_MS: u64 = 3_000;
+
+impl Model {
+    /// The latest first token of a provider with room, for `uncached_tokens` prompt tokens to read:
+    /// [`SLOW_FIRST_TOKEN_BASE_MS`] plus their prefill.
+    pub const fn slow_first_token_ms(self, uncached_tokens: u64) -> u64 {
+        SLOW_FIRST_TOKEN_BASE_MS.saturating_add(self.prefill_ms(uncached_tokens))
     }
 }
 
@@ -694,6 +707,16 @@ mod tests {
     use super::*;
 
     const ALICE: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+
+    #[test]
+    fn a_cold_long_prompt_is_not_slow_but_a_cached_one_queued_is() {
+        let m = Model::DeepSeekV41Flash;
+        // 220,000 uncached tokens measured at 15 to 23 s: inside the bound.
+        assert!(m.slow_first_token_ms(220_000) >= 23_000);
+        // The same prompt almost all cached leaves only the base: 15 s means it queued.
+        assert!(m.slow_first_token_ms(4_000) < 15_000);
+        assert_eq!(m.slow_first_token_ms(0), SLOW_FIRST_TOKEN_BASE_MS);
+    }
 
     #[test]
     fn accounts_parse_once_and_round_trip() {
