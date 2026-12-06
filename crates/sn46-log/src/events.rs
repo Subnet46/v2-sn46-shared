@@ -2,7 +2,7 @@
 //! service adds to its own enum. `ALL` is what the catalogue is generated from.
 
 use sn46_types::ids::{
-    AttemptNo, Block, CustomerId, EpochId, Hotkey, Provider, ProxyIdentity, RequestId,
+    AttemptNo, Block, CustomerId, EpochId, Hotkey, Model, Provider, ProxyIdentity, RequestId,
     RouterInstance, SlotId, SlotNo, Uid,
 };
 use sn46_types::outcome::{AttemptFailure, FaultSide};
@@ -487,9 +487,11 @@ events! {
         GroupLearned {
             provider: Provider, group: u16, keys: u32,
         } => Info, "keys merged into one group", routine(60), 5;
-        /// A group's learned capacity changed.
+        /// A group's learned capacity for one model changed: `reason` is `refused` (a 429), `slow`
+        /// (a first token past the provider-with-room bound) or `grew`.
         GroupCapacityChanged {
-            provider: Provider, group: u16, capacity: u32,
+            provider: Provider, model: Model, group: u16, before: u32, capacity: u32,
+            in_flight: u32, reason: &'static str,
         } => Info, "group capacity changed", Class::Ignore, 20;
         /// A newer revocation list was accepted.
         RevocationApplied {
