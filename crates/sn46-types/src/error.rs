@@ -256,6 +256,14 @@ pub enum PublicError {
     BadRequest(BadRequest),
     PayloadTooLarge,
     InsufficientCredit,
+    /// 402 to a hotkey-signed (`btauth/1`) caller whose balance cannot cover the request. The body
+    /// is the gamma standard's flat `{"error":"insufficient_balance"}` (ADR 0030).
+    InsufficientBalance,
+    /// 401: a `btauth/1` request that is malformed, stale, for another receiver, badly signed or
+    /// replayed.
+    BadSignature,
+    /// 503: gamma crediting is behind, so hotkey-signed requests wait (ADR 0030).
+    GammaPaused,
     /// 409: the request id is in use (S9).
     DuplicateRequest,
     TooManyRequests {
@@ -304,6 +312,9 @@ impl PublicError {
             Self::ModelNotFound
             | Self::PayloadTooLarge
             | Self::InsufficientCredit
+            | Self::InsufficientBalance
+            | Self::BadSignature
+            | Self::GammaPaused
             | Self::DuplicateRequest
             | Self::Internal => self.face_v2(),
         }
@@ -354,6 +365,24 @@ impl PublicError {
                 "insufficient_quota",
                 Some("insufficient_credit"),
                 "not enough credit for the worst case of this request",
+            ),
+            Self::InsufficientBalance => face(
+                402,
+                "insufficient_quota",
+                Some("insufficient_balance"),
+                "insufficient_balance",
+            ),
+            Self::BadSignature => face(
+                401,
+                INVALID,
+                Some("invalid_signature"),
+                "invalid, stale or replayed btauth/1 signature",
+            ),
+            Self::GammaPaused => face(
+                503,
+                "service_unavailable",
+                Some("gamma_paused"),
+                "gamma payments are paused while credits catch up",
             ),
             Self::DuplicateRequest => face(
                 409,
@@ -417,7 +446,7 @@ impl PublicError {
             Self::TooManyRequests { retry_after_secs } | Self::Unavailable { retry_after_secs } => {
                 Some(*retry_after_secs)
             }
-            Self::Timeout => Some(30),
+            Self::Timeout | Self::GammaPaused => Some(30),
             _ => None,
         }
     }
@@ -430,8 +459,13 @@ impl PublicError {
     }
 
     /// The JSON body, appended to `out`. OpenAI's error shape:
-    /// `{"error":{"message","type"[,"code"]}}`.
+    /// `{"error":{"message","type"[,"code"]}}`, except [`PublicError::InsufficientBalance`], which
+    /// is the gamma standard's flat `{"error":"insufficient_balance"}`.
     pub fn write_json(&self, out: &mut Vec<u8>) {
+        if matches!(self, Self::InsufficientBalance) {
+            out.extend_from_slice(br#"{"error":"insufficient_balance"}"#);
+            return;
+        }
         let face = self.face();
         out.extend_from_slice(br#"{"error":{"message":"#);
         write_json_string(self.message(), out);
@@ -457,8 +491,11 @@ impl PublicError {
         let mut bytes = Vec::with_capacity(160);
         self.write_json(&mut bytes);
         debug_assert!(std::str::from_utf8(&bytes).is_ok(), "only UTF-8 is written");
-        debug_assert!(bytes.starts_with(br#"{"error":{"message":""#));
-        debug_assert!(bytes.ends_with(b"}}"));
+        debug_assert!(
+            bytes.starts_with(br#"{"error":{"message":""#)
+                || matches!(self, Self::InsufficientBalance)
+        );
+        debug_assert!(bytes.ends_with(b"}"));
         String::from_utf8(bytes).unwrap_or_default()
     }
 }
@@ -853,6 +890,30 @@ mod tests {
                 .retry_after_secs(),
             Some(30)
         );
+    }
+
+    /// The gamma answers (ADR 0030): the 402 body is the standard's, byte for byte.
+    #[test]
+    fn gamma_answers_are_fixed() {
+        let cases: [(PublicError, u16, &str); 3] = [
+            (PublicError::InsufficientBalance, 402, r#"{"error":"insufficient_balance"}"#),
+            (
+                PublicError::BadSignature,
+                401,
+                r#"{"error":{"message":"invalid, stale or replayed btauth/1 signature","type":"invalid_request_error","code":"invalid_signature"}}"#,
+            ),
+            (
+                PublicError::GammaPaused,
+                503,
+                r#"{"error":{"message":"gamma payments are paused while credits catch up","type":"service_unavailable","code":"gamma_paused"}}"#,
+            ),
+        ];
+        for (e, status, body) in cases {
+            assert_eq!((e.status(), e.to_json().as_str()), (Some(status), body));
+            assert!(serde_json::from_str::<serde_json::Value>(body).is_ok());
+        }
+        assert_eq!(PublicError::GammaPaused.retry_after_secs(), Some(30));
+        assert_eq!(PublicError::InsufficientBalance.retry_after_secs(), None);
     }
 
     #[test]

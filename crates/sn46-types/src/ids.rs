@@ -487,6 +487,11 @@ numeric_id!(
     /// One API key of a customer. The secret is never stored, only its SHA-256.
     KeyId(u64)
 );
+impl KeyId {
+    /// The key of a hotkey-signed (`btauth/1`) caller, who has no API key (ADR 0030). Real keys
+    /// are numbered from 1 by the ledger, so 0 is never one of them.
+    pub const HOTKEY: Self = Self(0);
+}
 numeric_id!(
     /// An immutable version of the rate card. Versions only go up.
     RateVersion(u32)
