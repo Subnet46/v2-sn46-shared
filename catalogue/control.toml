@@ -94,6 +94,18 @@ field = "event=SnapshotPublished"
 class = "ignore"
 
 [[rule]]
+starts = "gamma spends credited"
+field = "event=GammaCredited"
+class = "ignore"
+
+[[rule]]
+starts = "gamma scan failed"
+field = "event=GammaScanFailed"
+class = "serious"
+severity = "warning"
+check = "gamma_scan"
+
+[[rule]]
 starts = "payee hotkey belongs to the owner coldkey"
 field = "event=PayeeOwnedByOwner"
 class = "serious"

@@ -72,6 +72,17 @@ events! {
         } => Info, "request refused for credit", routine(300), 5;
         /// A key that does not exist or is revoked was used.
         BadKey { why: &'static str } => Info, "request with a bad key", routine(600), 5;
+        /// A hotkey-signed (`btauth/1`) request was refused: malformed, stale, another receiver,
+        /// a bad signature or a replay (ADR 0030).
+        BtauthRejected { why: &'static str } => Info, "signed request refused", routine(600), 5;
+        /// Gamma crediting has not completed a scan for too long: hotkey-signed requests get 503.
+        GammaPaused {
+            scanned_age_secs: u64,
+        } => Error, "gamma requests paused", serious(Severity::Warning, "gamma_stale"), 1;
+        /// Gamma crediting caught up again: hotkey-signed requests are served.
+        GammaResumed {
+            scanned_age_secs: u64,
+        } => Info, "gamma requests resumed", Class::Ignore, 1;
         /// Holds nobody settled were returned after a restart.
         OrphanHoldsReleased {
             holds: u32, total: Charge,
@@ -348,6 +359,14 @@ events! {
         SnapshotPublished {
             version: u64, proxies: u32,
         } => Info, "snapshot published", Class::Ignore, 5;
+        /// A gamma scan at a finalized block credited spends (logged only when something grew).
+        GammaCredited {
+            block: Block, hotkeys: u32, credited: Charge,
+        } => Info, "gamma spends credited", Class::Ignore, 20;
+        /// A gamma scan failed; it is retried, and the router pauses gamma requests if it lasts.
+        GammaScanFailed {
+            detail: Detail,
+        } => Warn, "gamma scan failed", serious(Severity::Warning, "gamma_scan"), 5;
         /// A payee's hotkey belongs to the subnet owner's coldkey: the chain would burn its pay.
         PayeeOwnedByOwner {
             hotkey: Hotkey, uid: Uid,

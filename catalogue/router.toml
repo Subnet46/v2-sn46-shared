@@ -74,6 +74,24 @@ class = "routine"
 floor = 600
 
 [[rule]]
+starts = "signed request refused"
+field = "event=BtauthRejected"
+class = "routine"
+floor = 600
+
+[[rule]]
+starts = "gamma requests paused"
+field = "event=GammaPaused"
+class = "serious"
+severity = "warning"
+check = "gamma_stale"
+
+[[rule]]
+starts = "gamma requests resumed"
+field = "event=GammaResumed"
+class = "ignore"
+
+[[rule]]
 starts = "orphan holds released"
 field = "event=OrphanHoldsReleased"
 class = "routine"
