@@ -675,24 +675,26 @@ impl Iterator for Scalars<'_> {
     }
 }
 
-/// Unicode scalar values in the decoded text of the validated string body `inner`.
-pub fn char_count(inner: &[u8], escaped: bool) -> u32 {
-    // In valid UTF-8 every character has exactly one byte that is not a continuation byte.
-    let lead_bytes = inner.iter().filter(|&&byte| (byte & 0xC0) != 0x80).count();
-    let mut count = u32::try_from(lead_bytes).unwrap_or(u32::MAX);
+/// The length in UTF-8 bytes of a JSON string's text once its escapes are decoded (`inner` is
+/// what lies between the quotes, `escaped` whether it holds a backslash): `\u4e2d` is the 3 bytes
+/// of one CJK character, not 6. The size of the text, as a token estimate reads it.
+pub fn text_bytes(inner: &[u8], escaped: bool) -> u32 {
+    let mut count = u32::try_from(inner.len()).unwrap_or(u32::MAX);
     if !escaped {
         return count;
     }
     let mut at: usize = 0;
     while let Some(found) = inner.get(at..).and_then(|rest| memchr::memchr(b'\\', rest)) {
         let backslash = at.saturating_add(found);
-        let Some((consumed, _)) = escape(inner, backslash) else { break };
-        debug_assert!(consumed == 2 || consumed == 6 || consumed == 12);
-        // The escape's bytes were all counted above and stand for one character.
-        let extra = u32::try_from(consumed.saturating_sub(1)).unwrap_or(0);
+        let Some((consumed, scalar)) = escape(inner, backslash) else { break };
+        let decoded = char::from_u32(scalar).map_or(1, char::len_utf8);
+        debug_assert!(decoded <= consumed, "an escape is never shorter than what it stands for");
+        let extra = u32::try_from(consumed.saturating_sub(decoded)).unwrap_or(0);
         count = count.saturating_sub(extra);
         at = backslash.saturating_add(consumed);
     }
+    debug_assert!(count as usize <= inner.len(), "decoding never lengthens the text");
+    debug_assert!(count > 0 || inner.is_empty(), "every escape stands for at least one byte");
     count
 }
 
@@ -870,9 +872,10 @@ mod tests {
         assert!(text_equals(br"\u0061\ud83d\ude00", true, "a\u{1F600}".as_bytes()));
         assert!(!text_equals(br"\u0061", true, b"ab"));
         assert!(!text_equals(br"ab", false, b"a"));
-        assert_eq!(char_count("h\u{e9}llo".as_bytes(), false), 5);
-        assert_eq!(char_count(br"a\n\u00e9\ud83d\ude00\\", true), 5);
-        assert_eq!(char_count(b"", false), 0);
+        assert_eq!(text_bytes("h\u{e9}llo".as_bytes(), false), 6);
+        assert_eq!(text_bytes(br"a\n\u00e9\ud83d\ude00\\", true), 1 + 1 + 2 + 4 + 1);
+        assert_eq!(text_bytes(br"\u4e2d\u6587", true), 6, "two CJK characters, 3 bytes each");
+        assert_eq!(text_bytes(b"", false), 0);
     }
 
     #[test]

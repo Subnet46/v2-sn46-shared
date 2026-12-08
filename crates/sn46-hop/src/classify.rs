@@ -90,22 +90,52 @@ pub struct Verdict<'a> {
     pub finished: bool,
     /// The first top-level `model` member that is a string.
     pub model: Option<ModelId<'a>>,
-    /// Characters of `content` in the event's deltas.
-    pub visible_chars: u32,
-    /// Characters of reasoning text: `reasoning_content`, or `reasoning` where a delta has no
+    /// UTF-8 bytes of `content` text (escapes decoded) in the event's deltas, or in a
+    /// non-streamed answer's `message`.
+    pub visible_bytes: u32,
+    /// UTF-8 bytes of reasoning text: `reasoning_content`, or `reasoning` where a delta has no
     /// `reasoning_content` (providers that send both repeat the same text).
-    pub reasoning_chars: u32,
-    /// Characters of `reasoning_content` alone: the reasoning a cleaner that keeps that member
+    pub reasoning_bytes: u32,
+    /// UTF-8 bytes of `reasoning_content` alone: the reasoning a cleaner that keeps that member
     /// and strips `reasoning` forwards (ADR 0028).
-    pub reasoning_content_chars: u32,
+    pub reasoning_content_bytes: u32,
     /// Bytes of JSON in non-empty `tool_calls` arrays.
     pub tool_calls_bytes: u32,
-    /// Characters of `refusal` text in the event's deltas: answer text for an output cut, though
+    /// UTF-8 bytes of the generated text in those tool calls, escapes decoded: each function's
+    /// `name` and `arguments`, not the JSON around them that every streamed fragment repeats
+    /// (Codex gate 2).
+    pub tool_text_bytes: u32,
+    /// UTF-8 bytes of `refusal` text in the event's deltas or message: answer text for an output
+    /// cut, though
     /// no token (v1's classifier reads none from it, and the signal stays v1's).
-    pub refusal_chars: u32,
+    pub refusal_bytes: u32,
 }
 
+/// Bytes of output text per token in our own estimate: about right for English and code, and
+/// close for Chinese, whose characters are 3 bytes and about one token each. Billed only when a
+/// provider reports no usage, and never as the floor a provider's count is held to (that stays
+/// one token per token event: a count that cannot be too high).
+pub const BYTES_PER_TOKEN: u32 = 4;
+
 impl Verdict<'_> {
+    /// Our estimate of the output tokens in `bytes` of this event's text (the caller adds up the
+    /// parts the answer kept): [`BYTES_PER_TOKEN`] a token, and at least one for an event that
+    /// carried a token.
+    pub fn tokens_in(&self, bytes: u32) -> u32 {
+        let token = matches!(self.signal, Signal::Token | Signal::TokenTerminal);
+        bytes.div_ceil(BYTES_PER_TOKEN).max(u32::from(token))
+    }
+
+    /// [`Verdict::tokens_in`] all of this event's output text: content, reasoning, tool calls and
+    /// refusal, as a reader of the provider's stream counts it.
+    pub fn own_tokens(&self) -> u32 {
+        let bytes =
+            [self.visible_bytes, self.reasoning_bytes, self.tool_text_bytes, self.refusal_bytes]
+                .into_iter()
+                .fold(0u32, u32::saturating_add);
+        self.tokens_in(bytes)
+    }
+
     /// The verdict on a block without data: it says nothing.
     /// A verdict for an event with nothing in it (for the cleaner).
     pub const fn silent() -> Self {
@@ -119,11 +149,12 @@ impl Verdict<'_> {
             usage: UsageSeen::Absent,
             finished: false,
             model: None,
-            visible_chars: 0,
-            reasoning_chars: 0,
-            reasoning_content_chars: 0,
+            visible_bytes: 0,
+            reasoning_bytes: 0,
+            reasoning_content_bytes: 0,
             tool_calls_bytes: 0,
-            refusal_chars: 0,
+            tool_text_bytes: 0,
+            refusal_bytes: 0,
         }
     }
 }
@@ -191,11 +222,36 @@ struct Walk {
     error: bool,
     usage: UsageSeen,
     model: Option<(Range<usize>, bool)>,
-    visible_chars: u32,
-    reasoning_chars: u32,
-    reasoning_content_chars: u32,
+    visible_bytes: u32,
+    reasoning_bytes: u32,
+    reasoning_content_bytes: u32,
     tool_calls_bytes: u32,
-    refusal_chars: u32,
+    tool_text_bytes: u32,
+    refusal_bytes: u32,
+    /// The text of the current choice's `message`, and its tool calls (JSON bytes, text bytes):
+    /// a repeated `message` replaces it, the choice's end adds it (Codex gate 3).
+    message: Option<(DeltaText, (u32, u32))>,
+}
+
+impl Walk {
+    /// The current choice's `message`, if any, added to the event's.
+    fn add_message(&mut self) {
+        let Some((text, (json_bytes, text_bytes))) = self.message.take() else { return };
+        self.add_text(&text);
+        self.tool_calls_bytes = self.tool_calls_bytes.saturating_add(json_bytes);
+        self.tool_text_bytes = self.tool_text_bytes.saturating_add(text_bytes);
+        self.refusal_bytes = self.refusal_bytes.saturating_add(text.refusal);
+        debug_assert!(self.message.is_none());
+    }
+
+    /// One delta's or message's text added to the event's.
+    fn add_text(&mut self, text: &DeltaText) {
+        let reasoning = text.reasoning_content.or(text.reasoning).unwrap_or(0);
+        self.visible_bytes = self.visible_bytes.saturating_add(text.content);
+        self.reasoning_bytes = self.reasoning_bytes.saturating_add(reasoning);
+        let kept = text.reasoning_content.unwrap_or(0);
+        self.reasoning_content_bytes = self.reasoning_content_bytes.saturating_add(kept);
+    }
 }
 
 /// A member with its key decoded.
@@ -447,6 +503,52 @@ fn tool_call<E: Editor>(d: &[u8], at: usize, editor: &mut E) -> Option<usize> {
     }
 }
 
+/// The decoded bytes of a JSON string at `at`, `None` for anything else.
+fn string_bytes(d: &[u8], at: usize) -> Option<u32> {
+    let quoted = json::string(d, at)?;
+    let inner = d.get(at.checked_add(1)?..quoted.end.checked_sub(1)?)?;
+    let bytes = json::text_bytes(inner, quoted.escaped);
+    debug_assert!(bytes as usize <= inner.len(), "decoding never lengthens the text");
+    Some(bytes)
+}
+
+/// The generated text of the tool-call array at `at` (already read whole by the caller): the
+/// decoded bytes of each element's `function.name` and `function.arguments` strings.
+fn tool_text(d: &[u8], at: usize) -> u32 {
+    let mut bytes: u32 = 0;
+    let Some(mut elements) = Elements::open(d, at) else { return 0 };
+    // Bounded by the array: every element consumes bytes of it.
+    while let Some(Item::At(element)) = elements.next() {
+        let Some(element_end) = json::skip(d, element, EVENT_DEPTH_MAX) else { break };
+        debug_assert!(element_end > element);
+        if let Some(function) = member_value(d, element, b"function") {
+            for key in [&b"name"[..], b"arguments"] {
+                let text = member_value(d, function, key).and_then(|value| string_bytes(d, value));
+                bytes = bytes.saturating_add(text.unwrap_or(0));
+            }
+        }
+        elements.advance(element_end);
+    }
+    bytes
+}
+
+/// Where the value of the last member named `key` of the object at `at` starts, read only.
+fn member_value(d: &[u8], at: usize, key: &[u8]) -> Option<usize> {
+    let mut members = Members::open(d, at)?;
+    let mut buffer: KeyBuf = [0; json::KEY_BYTES_MAX];
+    let mut found = None;
+    // Bounded by the object: every member consumes bytes of it.
+    while let Some(Step::Member(member)) = members.next() {
+        let end = json::skip(d, member.value, EVENT_DEPTH_MAX)?;
+        debug_assert!(end > member.value);
+        if json::key_name(d, &member, &mut buffer) == key {
+            found = Some(member.value);
+        }
+        members.keep(end);
+    }
+    found
+}
+
 /// `tool_calls` in a delta: null, or an array, non-empty for a token.
 fn tool_calls<E: Editor>(
     d: &[u8],
@@ -476,6 +578,7 @@ fn tool_calls<E: Editor>(
         walk.token = true;
         let bytes = u32::try_from(end.saturating_sub(at)).unwrap_or(u32::MAX);
         walk.tool_calls_bytes = walk.tool_calls_bytes.saturating_add(bytes);
+        walk.tool_text_bytes = walk.tool_text_bytes.saturating_add(tool_text(d, at));
     }
     debug_assert!(end > at);
     Some(end)
@@ -499,8 +602,8 @@ fn delta_member<E: Editor>(
             let end = json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(4))?;
             if let Some(quoted) = json::string(d, at) {
                 let inner = d.get(at.checked_add(1)?..quoted.end.checked_sub(1)?)?;
-                let chars = json::char_count(inner, quoted.escaped);
-                text.refusal = text.refusal.saturating_add(chars);
+                let bytes = json::text_bytes(inner, quoted.escaped);
+                text.refusal = text.refusal.saturating_add(bytes);
             }
             return Some(end);
         }
@@ -512,14 +615,14 @@ fn delta_member<E: Editor>(
     }
     let quoted = json::string(d, at)?;
     let inner = d.get(at.checked_add(1)?..quoted.end.checked_sub(1)?)?;
-    let chars = json::char_count(inner, quoted.escaped);
+    let bytes = json::text_bytes(inner, quoted.escaped);
     walk.token |= !inner.is_empty();
     match bit {
-        CONTENT => text.content = chars,
-        REASONING_CONTENT => text.reasoning_content = Some(chars),
-        _ => text.reasoning = Some(chars),
+        CONTENT => text.content = bytes,
+        REASONING_CONTENT => text.reasoning_content = Some(bytes),
+        _ => text.reasoning = Some(bytes),
     }
-    debug_assert!(chars as usize <= inner.len());
+    debug_assert!(bytes as usize <= inner.len());
     Some(quoted.end)
 }
 
@@ -532,12 +635,8 @@ fn delta<E: Editor>(d: &[u8], at: usize, walk: &mut Walk, editor: &mut E) -> Opt
     loop {
         let member = match members.next()? {
             Step::End(after) => {
-                let reasoning = text.reasoning_content.or(text.reasoning).unwrap_or(0);
-                walk.visible_chars = walk.visible_chars.saturating_add(text.content);
-                walk.reasoning_chars = walk.reasoning_chars.saturating_add(reasoning);
-                let kept = text.reasoning_content.unwrap_or(0);
-                walk.reasoning_content_chars = walk.reasoning_content_chars.saturating_add(kept);
-                walk.refusal_chars = walk.refusal_chars.saturating_add(text.refusal);
+                walk.add_text(&text);
+                walk.refusal_bytes = walk.refusal_bytes.saturating_add(text.refusal);
                 debug_assert!(after > at);
                 return Some(after);
             }
@@ -555,27 +654,61 @@ fn delta<E: Editor>(d: &[u8], at: usize, walk: &mut Walk, editor: &mut E) -> Opt
     }
 }
 
-/// A `message` (the non-streaming twin of `delta`): nothing is classified from it, vendor fields
-/// are cut from it. An object or null; anything else makes the event unreadable (v1 accepts any
-/// value: a leniency written down in `corner-cases-wire.md`, overnight review W3).
-fn message<E: Editor>(d: &[u8], at: usize, editor: &mut E) -> Option<usize> {
+/// A `message` (the non-streaming twin of `delta`): nothing is classified from it (v1 reads no
+/// token from it), only the size of its text is read, for our own count of the answer's tokens;
+/// vendor fields are cut from it. An object or null; anything else makes the event unreadable (v1
+/// accepts any value: a leniency written down in `corner-cases-wire.md`, overnight review W3).
+fn message<E: Editor>(d: &[u8], at: usize, walk: &mut Walk, editor: &mut E) -> Option<usize> {
     if let Some(end) = json::null(d, at) {
+        walk.message = None;
         return Some(end);
     }
     let mut members = Members::open(d, at)?;
+    let mut text = DeltaText::default();
+    let mut tool_calls: (u32, u32) = (0, 0);
     let mut buffer: KeyBuf = [0; json::KEY_BYTES_MAX];
     // Bounded by the event: every member consumes bytes of it.
     loop {
         let member = match members.next()? {
             Step::End(after) => {
                 debug_assert!(after > at);
+                walk.message = Some((text, tool_calls));
                 return Some(after);
             }
             Step::Member(member) => member,
         };
         let value_end = json::skip(d, member.value, EVENT_DEPTH_MAX.saturating_sub(4))?;
-        let strip = editor.strips(Scope::Delta, json::key_name(d, &member, &mut buffer));
+        let name = json::key_name(d, &member, &mut buffer);
+        message_text(d, (name, member.value, value_end), &mut text, &mut tool_calls);
+        let strip = editor.strips(Scope::Delta, name);
         settle(&mut members, &member, value_end, strip, editor);
+    }
+}
+
+/// The size of one member of a `message` whose value spans `at..end`, if it is answer text or
+/// tool calls; a repeated key's last value counts (the message is not classified, so not refused).
+fn message_text(
+    d: &[u8],
+    (name, at, end): (&[u8], usize, usize),
+    text: &mut DeltaText,
+    tool_calls: &mut (u32, u32),
+) {
+    let size = || string_bytes(d, at);
+    match name {
+        b"content" => text.content = size().unwrap_or(0),
+        b"reasoning_content" => text.reasoning_content = size(),
+        b"reasoning" => text.reasoning = size(),
+        b"refusal" => text.refusal = size().unwrap_or(0),
+        b"tool_calls" => {
+            let calls =
+                d.get(at) == Some(&b'[') && d.get(json::ws(d, at.saturating_add(1))) != Some(&b']');
+            *tool_calls = if calls {
+                (u32::try_from(end.saturating_sub(at)).unwrap_or(u32::MAX), tool_text(d, at))
+            } else {
+                (0, 0)
+            };
+        }
+        _ => {}
     }
 }
 
@@ -610,7 +743,7 @@ fn choice_member<E: Editor>(
                 None => delta(d, at, walk, editor),
             }
         }
-        b"message" => message(d, at, editor),
+        b"message" => message(d, at, walk, editor),
         _ => json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(3)),
     }
 }
@@ -623,7 +756,10 @@ fn choice<E: Editor>(d: &[u8], at: usize, walk: &mut Walk, editor: &mut E) -> Op
     // Bounded by the event: every member consumes bytes of it.
     loop {
         let member = match members.next()? {
-            Step::End(after) => return Some(after),
+            Step::End(after) => {
+                walk.add_message();
+                return Some(after);
+            }
             Step::Member(member) => member,
         };
         let name = json::key_name(d, &member, &mut buffer);
@@ -793,11 +929,12 @@ pub fn read<'a, E: Editor>(data: &'a [u8], editor: &mut E) -> (Verdict<'a>, usiz
         usage: walk.usage,
         finished: walk.finished,
         model,
-        visible_chars: walk.visible_chars,
-        reasoning_chars: walk.reasoning_chars,
-        reasoning_content_chars: walk.reasoning_content_chars,
+        visible_bytes: walk.visible_bytes,
+        reasoning_bytes: walk.reasoning_bytes,
+        reasoning_content_bytes: walk.reasoning_content_bytes,
         tool_calls_bytes: walk.tool_calls_bytes,
-        refusal_chars: walk.refusal_chars,
+        tool_text_bytes: walk.tool_text_bytes,
+        refusal_bytes: walk.refusal_bytes,
     };
     (verdict, offset)
 }
