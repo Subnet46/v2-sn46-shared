@@ -23,6 +23,7 @@ use std::fmt;
 use crate::ids::{Model, Provider};
 use crate::outcome::{AttemptFailure, FaultSide};
 use crate::request::RequestError;
+use crate::snapshot::Lacks;
 use crate::units::Charge;
 
 // ------------------------------------------------------------------ what happened (internal)
@@ -73,6 +74,22 @@ pub enum ClientFaultKind {
     Other,
 }
 
+/// Why no provider a request may use can ever take it: not a lack of capacity, so a retry never
+/// helps and the customer is told what to change. Judged over every provider the request's pot may
+/// use, whatever their health or room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfit {
+    /// The body is larger than every provider's body limit; `limit_bytes` is the largest.
+    Body { limit_bytes: u32, body_bytes: u64 },
+    /// The prompt bound plus the output limit is more than every provider's context;
+    /// `limit_tokens` is the largest.
+    Context { limit_tokens: u32, tokens: u64 },
+    /// Every provider refuses a feature the request uses: these.
+    Feature(Lacks),
+    /// Each provider refuses it, for reasons no one limit explains.
+    Mixed,
+}
+
 /// Every way a request fails to complete normally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
@@ -88,6 +105,8 @@ pub enum Failure {
     /// two requests can never share one settlement.
     DuplicateRequest,
     Overloaded(Overload),
+    /// No provider the request may use can ever take it.
+    Unfit(Unfit),
     /// Every attempt failed before output. Slots tried, in order, with why each failed.
     NotServed {
         attempts: Vec<(Provider, AttemptFailure)>,
@@ -128,6 +147,10 @@ impl Failure {
             Self::Overloaded(Overload::Customer) => "overloaded_customer",
             Self::Overloaded(Overload::NoCapacity) => "overloaded_no_capacity",
             Self::Overloaded(Overload::Draining) => "overloaded_draining",
+            Self::Unfit(Unfit::Body { .. }) => "unfit_body",
+            Self::Unfit(Unfit::Context { .. }) => "unfit_context",
+            Self::Unfit(Unfit::Feature(_)) => "unfit_feature",
+            Self::Unfit(Unfit::Mixed) => "unfit_mixed",
             Self::NotServed { attempts } => match summarise(attempts) {
                 NotServedAs::Busy => "not_served_busy",
                 NotServedAs::Timeout => "not_served_timeout",
@@ -194,6 +217,7 @@ impl Failure {
             Self::Overloaded(Overload::NoCapacity | Overload::Draining) => {
                 PublicError::Unavailable { retry_after_secs: 5 }
             }
+            Self::Unfit(unfit) => PublicError::Unfit(*unfit),
             Self::NotServed { attempts } => match summarise(attempts) {
                 NotServedAs::Busy => PublicError::TooManyRequests { retry_after_secs: 5 },
                 NotServedAs::Timeout => PublicError::Timeout,
@@ -207,6 +231,33 @@ impl Failure {
             ) => PublicError::Internal,
         };
         Some(public)
+    }
+}
+
+impl Unfit {
+    /// What the customer is told: the limit and what the request asked for.
+    fn message(self) -> String {
+        debug_assert!(
+            !matches!(self, Self::Feature(features) if features.is_none()),
+            "a feature refusal names a feature"
+        );
+        match self {
+            Self::Body { limit_bytes, body_bytes } => format!(
+                "the request body is {body_bytes} bytes; the most this model accepts is \
+                 {limit_bytes} bytes"
+            ),
+            Self::Context { limit_tokens, tokens } => format!(
+                "This model's maximum context length is {limit_tokens} tokens. However, you \
+                 requested {tokens} tokens (the prompt plus the output limit). Please reduce the \
+                 length of the messages or the output limit."
+            ),
+            Self::Feature(features) => {
+                format!("no provider of this model supports {}", features.names().join(", "))
+            }
+            Self::Mixed => "no provider of this model accepts this request: its size, context \
+                            and features together exceed what each one takes"
+                .to_owned(),
+        }
     }
 }
 
@@ -269,6 +320,8 @@ pub enum PublicError {
     Interrupted,
     /// A provider's complaint about the request, passed on scrubbed.
     Rejected(ClientFault),
+    /// No provider of the model can take the request: what limit it is over, never retried.
+    Unfit(Unfit),
     Internal,
 }
 
@@ -301,6 +354,7 @@ impl PublicError {
             | Self::Interrupted => self.face_relay(),
             Self::BadRequest(kind) => Self::face_bad_request(*kind),
             Self::Rejected(fault) => Self::face_rejected(fault.kind),
+            Self::Unfit(unfit) => Self::face_unfit(*unfit),
             Self::ModelNotFound
             | Self::PayloadTooLarge
             | Self::InsufficientCredit
@@ -387,6 +441,26 @@ impl PublicError {
         face(400, INVALID, Some(code), message)
     }
 
+    /// The message names the limit, so the fixed message is empty ([`Unfit::message`]). A context
+    /// too long is OpenAI's `context_length_exceeded`, which client libraries recognise.
+    fn face_unfit(unfit: Unfit) -> Face {
+        const INVALID: &str = "invalid_request_error";
+        debug_assert!(
+            match unfit {
+                Unfit::Body { limit_bytes, body_bytes } => u64::from(limit_bytes) < body_bytes,
+                Unfit::Context { limit_tokens, tokens } => u64::from(limit_tokens) < tokens,
+                Unfit::Feature(_) | Unfit::Mixed => true,
+            },
+            "an unfit request is over the limit it is told"
+        );
+        match unfit {
+            Unfit::Body { .. } => face(413, INVALID, Some("payload_too_large"), ""),
+            Unfit::Context { .. } => face(400, INVALID, Some("context_length_exceeded"), ""),
+            Unfit::Feature(_) => face(400, INVALID, Some("unsupported_feature"), ""),
+            Unfit::Mixed => face(400, INVALID, Some("unsupported_request"), ""),
+        }
+    }
+
     /// The message of a rejection is the provider's scrubbed text, so the fixed message is empty.
     fn face_rejected(kind: ClientFaultKind) -> Face {
         const INVALID: &str = "invalid_request_error";
@@ -422,10 +496,11 @@ impl PublicError {
         }
     }
 
-    fn message(&self) -> &str {
+    fn message(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            Self::Rejected(fault) => fault.message.as_str(),
-            other => other.face().message,
+            Self::Rejected(fault) => fault.message.as_str().into(),
+            Self::Unfit(unfit) => unfit.message().into(),
+            other => other.face().message.into(),
         }
     }
 
@@ -434,7 +509,7 @@ impl PublicError {
     pub fn write_json(&self, out: &mut Vec<u8>) {
         let face = self.face();
         out.extend_from_slice(br#"{"error":{"message":"#);
-        write_json_string(self.message(), out);
+        write_json_string(&self.message(), out);
         out.extend_from_slice(br#","type":""#);
         out.extend_from_slice(face.kind.as_bytes());
         out.push(b'"');
@@ -754,6 +829,10 @@ mod tests {
             Failure::Interrupted(FaultSide::Miner),
             Failure::Interrupted(FaultSide::Router),
             Failure::CustomerLeft,
+            Failure::Unfit(Unfit::Body { limit_bytes: 1_048_576, body_bytes: 2_000_000 }),
+            Failure::Unfit(Unfit::Context { limit_tokens: 262_144, tokens: 300_000 }),
+            Failure::Unfit(Unfit::Feature(Lacks { logprobs: true, ..Lacks::NONE })),
+            Failure::Unfit(Unfit::Mixed),
         ];
         v.extend(
             [
@@ -891,6 +970,42 @@ mod tests {
             "labels are distinct enough to tell failures apart: {}",
             labels.len()
         );
+    }
+
+    #[test]
+    fn a_request_no_provider_can_take_names_the_limit_and_is_never_retried() {
+        let cases = [
+            (
+                Unfit::Body { limit_bytes: 1_048_576, body_bytes: 2_000_000 },
+                413,
+                "payload_too_large",
+                "the request body is 2000000 bytes; the most this model accepts is 1048576 bytes",
+            ),
+            (
+                Unfit::Context { limit_tokens: 262_144, tokens: 300_000 },
+                400,
+                "context_length_exceeded",
+                "This model's maximum context length is 262144 tokens. However, you requested \
+                 300000 tokens (the prompt plus the output limit). Please reduce the length of \
+                 the messages or the output limit.",
+            ),
+            (
+                Unfit::Feature(Lacks { logprobs: true, response_format: true, ..Lacks::NONE }),
+                400,
+                "unsupported_feature",
+                "no provider of this model supports logprobs, response_format",
+            ),
+        ];
+        for (unfit, status, code, message) in cases {
+            let public = Failure::Unfit(unfit).public().unwrap();
+            assert_eq!(public.status(), Some(status));
+            assert_eq!(public.retry_after_secs(), None, "retrying never helps");
+            let v: serde_json::Value = serde_json::from_str(&public.to_json()).unwrap();
+            assert_eq!(
+                (v["error"]["code"].as_str(), v["error"]["message"].as_str()),
+                (Some(code), Some(message))
+            );
+        }
     }
 
     #[test]
