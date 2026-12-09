@@ -601,7 +601,12 @@ fn refusal_text_is_measured_but_is_no_token() {
     );
     assert_eq!(verdict.own_tokens(), 2, "refusal text sent is output in our estimate");
     let twice = classify(br#"{"choices":[{"delta":{"refusal":"ab","refusal":"c"}}]}"#);
-    assert_eq!(twice.refusal_bytes, 3, "every occurrence counts");
+    assert_eq!(
+        twice.refusal_bytes, 1,
+        "a repeated key counts its last value, as a client reads it"
+    );
+    let then_null = classify(br#"{"choices":[{"delta":{"refusal":"abcd","refusal":null}}]}"#);
+    assert_eq!(then_null.refusal_bytes, 0, "a last null leaves no refusal text");
     assert_eq!(classify(br#"{"choices":[{"delta":{"refusal":null}}]}"#).refusal_bytes, 0);
 }
 
