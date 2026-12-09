@@ -247,9 +247,9 @@ impl Unfit {
                  {limit_bytes} bytes"
             ),
             Self::Context { limit_tokens, tokens } => format!(
-                "This model's maximum context length is {limit_tokens} tokens. However, you \
-                 requested {tokens} tokens (the prompt plus the output limit). Please reduce the \
-                 length of the messages or the output limit."
+                "This model's maximum context length is {limit_tokens} tokens. However, this \
+                 request may need up to {tokens} tokens (the prompt plus the output limit). \
+                 Please reduce the length of the messages or the output limit."
             ),
             Self::Feature(features) => {
                 format!("no provider of this model supports {}", features.names().join(", "))
@@ -985,9 +985,9 @@ mod tests {
                 Unfit::Context { limit_tokens: 262_144, tokens: 300_000 },
                 400,
                 "context_length_exceeded",
-                "This model's maximum context length is 262144 tokens. However, you requested \
-                 300000 tokens (the prompt plus the output limit). Please reduce the length of \
-                 the messages or the output limit.",
+                "This model's maximum context length is 262144 tokens. However, this request \
+                 may need up to 300000 tokens (the prompt plus the output limit). Please reduce \
+                 the length of the messages or the output limit.",
             ),
             (
                 Unfit::Feature(Lacks { logprobs: true, response_format: true, ..Lacks::NONE }),
