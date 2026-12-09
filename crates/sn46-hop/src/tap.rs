@@ -30,9 +30,11 @@ pub struct Totals {
     pub done: bool,
     /// An event came after `[DONE]`: the provider kept talking past its own end marker.
     pub after_done: bool,
-    pub visible_chars: u64,
-    pub reasoning_chars: u64,
+    pub visible_bytes: u64,
+    pub reasoning_bytes: u64,
     pub tool_calls_bytes: u64,
+    /// Our estimate of the output tokens, reasoning included ([`Verdict::own_tokens`]).
+    pub own_tokens: u64,
     /// The LAST usage object of the stream. An earlier valid one does not survive a later broken
     /// one: the last word is what the provider bills by.
     pub usage: Option<Result<Tokens, UsageError>>,
@@ -61,9 +63,10 @@ impl Totals {
         }
         self.finished |= verdict.finished;
         self.unreadable = self.unreadable.saturating_add(u64::from(verdict.unreadable));
-        self.visible_chars = self.visible_chars.saturating_add(u64::from(verdict.visible_chars));
-        self.reasoning_chars =
-            self.reasoning_chars.saturating_add(u64::from(verdict.reasoning_chars));
+        self.visible_bytes = self.visible_bytes.saturating_add(u64::from(verdict.visible_bytes));
+        self.reasoning_bytes =
+            self.reasoning_bytes.saturating_add(u64::from(verdict.reasoning_bytes));
+        self.own_tokens = self.own_tokens.saturating_add(u64::from(verdict.own_tokens()));
         self.tool_calls_bytes =
             self.tool_calls_bytes.saturating_add(u64::from(verdict.tool_calls_bytes));
         if let UsageSeen::Object(counts) = verdict.usage {

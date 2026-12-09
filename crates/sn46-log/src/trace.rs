@@ -118,8 +118,8 @@ pub struct Trace {
     /// stream shows here.
     pub events_out: u32,
     pub longest_gap_micros: u32,
-    /// Slots that were usable when the request was routed, and how many were skipped as full or
-    /// cooling.
+    /// Slots of the model usable with room when the request was routed, and how many of them were
+    /// skipped because the request does not fit their provider (body, context or a feature).
     pub slots_usable: u16,
     pub slots_skipped: u16,
     /// In-flight requests on this router when this one was accepted.

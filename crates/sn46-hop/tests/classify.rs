@@ -245,7 +245,7 @@ fn tool_call_deltas_are_tokens() {
     let verdict = classify(call.as_bytes());
     assert_eq!(verdict.signal, Signal::Token);
     assert_eq!(verdict.tool_calls_bytes, 84);
-    assert_eq!((verdict.visible_chars, verdict.reasoning_chars), (0, 0));
+    assert_eq!((verdict.visible_bytes, verdict.reasoning_bytes), (0, 0));
     assert_eq!(signal(r#"{"choices":[{"delta":{"tool_calls":[]}}]}"#), Signal::Other);
     assert_eq!(signal("{\"choices\":[{\"delta\":{\"tool_calls\":[ \n ]}}]}"), Signal::Other);
     assert_eq!(signal(r#"{"choices":[{"delta":{"tool_calls":[null]}}]}"#), Signal::Token);
@@ -395,31 +395,35 @@ fn odd_numbers_in_fields_nobody_reads_pass() {
 }
 
 #[test]
-fn text_lengths_count_characters_once() {
+fn text_lengths_count_decoded_utf8_bytes_once() {
     let data = "{\"choices\":[{\"delta\":{\"content\":\"h\u{e9}llo \u{1F600}\",\"reasoning_content\":\"abc\",\"reasoning\":\"abc\"}}]}";
     let verdict = classify(data.as_bytes());
     assert_eq!(
-        (verdict.visible_chars, verdict.reasoning_chars),
-        (7, 3),
+        (verdict.visible_bytes, verdict.reasoning_bytes),
+        (11, 3),
         "both reasoning spellings carry one text"
     );
     let escaped = r#"{"choices":[{"delta":{"content":"a\n\"\u00e9\ud83d\ude00\\"}}]}"#;
-    assert_eq!(classify(escaped.as_bytes()).visible_chars, 6);
-    let alias_only = r#"{"choices":[{"delta":{"reasoning":"abcd"}}]}"#;
-    assert_eq!(classify(alias_only.as_bytes()).reasoning_chars, 4);
-    assert_eq!(classify(alias_only.as_bytes()).reasoning_content_chars, 0);
-    let null_main = r#"{"choices":[{"delta":{"reasoning_content":null,"reasoning":"abcd"}}]}"#;
-    assert_eq!(classify(null_main.as_bytes()).reasoning_chars, 4);
     assert_eq!(
-        classify(null_main.as_bytes()).reasoning_content_chars,
+        classify(escaped.as_bytes()).visible_bytes,
+        10,
+        "escapes count as what they decode to"
+    );
+    let alias_only = r#"{"choices":[{"delta":{"reasoning":"abcd"}}]}"#;
+    assert_eq!(classify(alias_only.as_bytes()).reasoning_bytes, 4);
+    assert_eq!(classify(alias_only.as_bytes()).reasoning_content_bytes, 0);
+    let null_main = r#"{"choices":[{"delta":{"reasoning_content":null,"reasoning":"abcd"}}]}"#;
+    assert_eq!(classify(null_main.as_bytes()).reasoning_bytes, 4);
+    assert_eq!(
+        classify(null_main.as_bytes()).reasoning_content_bytes,
         0,
         "only the alias had text"
     );
-    assert_eq!(classify(data.as_bytes()).reasoning_content_chars, 3);
+    assert_eq!(classify(data.as_bytes()).reasoning_content_bytes, 3);
     let two_choices =
         r#"{"choices":[{"delta":{"content":"ab"}},{"delta":{"content":"cde","reasoning":"f"}}]}"#;
     let verdict = classify(two_choices.as_bytes());
-    assert_eq!((verdict.visible_chars, verdict.reasoning_chars), (5, 1));
+    assert_eq!((verdict.visible_bytes, verdict.reasoning_bytes), (5, 1));
 }
 
 #[test]
@@ -466,7 +470,8 @@ fn a_non_streaming_body_reads_as_terminal_with_usage() {
     let body = r#"{"id":"x","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":6,"completion_tokens":2}}"#;
     let verdict = classify(body.as_bytes());
     assert_eq!(verdict.signal, Signal::Terminal);
-    assert_eq!(verdict.visible_chars, 0, "a message is not a delta: v1 reads no token from it");
+    assert_eq!(verdict.visible_bytes, 2, "its text is measured for our own count");
+    assert_eq!(verdict.own_tokens(), 1);
     assert!(matches!(verdict.usage, UsageSeen::Object(Ok(_))));
 }
 
@@ -589,8 +594,74 @@ fn a_second_details_object_is_offered_to_the_editor_too() {
 #[test]
 fn refusal_text_is_measured_but_is_no_token() {
     let verdict = classify(br#"{"choices":[{"delta":{"refusal":"I can\u00e9t"}}]}"#);
-    assert_eq!((verdict.signal, verdict.refusal_chars), (Signal::Other, 7));
+    assert_eq!(
+        (verdict.signal, verdict.refusal_bytes),
+        (Signal::Other, 8),
+        "an escaped e-acute is 2 bytes"
+    );
+    assert_eq!(verdict.own_tokens(), 2, "refusal text sent is output in our estimate");
     let twice = classify(br#"{"choices":[{"delta":{"refusal":"ab","refusal":"c"}}]}"#);
-    assert_eq!(twice.refusal_chars, 3, "every occurrence counts");
-    assert_eq!(classify(br#"{"choices":[{"delta":{"refusal":null}}]}"#).refusal_chars, 0);
+    assert_eq!(twice.refusal_bytes, 3, "every occurrence counts");
+    assert_eq!(classify(br#"{"choices":[{"delta":{"refusal":null}}]}"#).refusal_bytes, 0);
+}
+
+#[test]
+fn our_own_count_is_a_token_per_four_bytes_and_one_at_least() {
+    let one = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
+    assert_eq!(classify(one.as_bytes()).own_tokens(), 1);
+    // A provider that packs many tokens into one event.
+    let packed =
+        r#"{"choices":[{"delta":{"content":"The quick brown fox jumps over the lazy dog."}}]}"#;
+    assert_eq!(classify(packed.as_bytes()).own_tokens(), 11);
+    // Chinese, written raw or escaped: 3 bytes a character.
+    let raw = "{\"choices\":[{\"delta\":{\"content\":\"\u{4e2d}\u{6587}\u{5b57}\u{7b26}\"}}]}";
+    let escaped = r#"{"choices":[{"delta":{"content":"中文字符"}}]}"#;
+    assert_eq!(classify(raw.as_bytes()).own_tokens(), 3);
+    assert_eq!(classify(escaped.as_bytes()).own_tokens(), 3);
+    let reasoning = r#"{"choices":[{"delta":{"reasoning_content":"abcdefgh","content":"ijkl"}}]}"#;
+    let verdict = classify(reasoning.as_bytes());
+    assert_eq!(verdict.own_tokens(), 3);
+    assert_eq!(verdict.tokens_in(verdict.visible_bytes), 1, "the parts the caller adds up");
+    let usage_only = r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+    assert_eq!(classify(usage_only.as_bytes()).own_tokens(), 0);
+}
+
+#[test]
+fn tool_calls_count_their_generated_text_not_the_json_around_it() {
+    // Codex gate 2: arguments streamed a byte at a time repeat ~40 bytes of JSON each.
+    let fragment =
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"x"}}]}}]}"#;
+    let verdict = classify(fragment.as_bytes());
+    assert_eq!((verdict.tool_text_bytes, verdict.own_tokens()), (1, 1));
+    assert!(verdict.tool_calls_bytes > 40, "the array is still measured for the cut");
+    let named = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}","x_vendor":"a long vendor value"}}]}}]}"#;
+    assert_eq!(classify(named.as_bytes()).tool_text_bytes, 11 + 16, "name and decoded arguments");
+}
+
+#[test]
+fn a_non_streaming_message_is_measured_but_not_classified() {
+    let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"abcdefgh","reasoning_content":"ijkl","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+    let verdict = classify(body.as_bytes());
+    assert_eq!(verdict.signal, Signal::Terminal, "no token is read from a message");
+    assert_eq!((verdict.visible_bytes, verdict.reasoning_bytes), (8, 4));
+    assert!(verdict.tool_calls_bytes > 0);
+    let empty =
+        r#"{"choices":[{"message":{"content":null,"tool_calls":[]},"finish_reason":"stop"}]}"#;
+    let verdict = classify(empty.as_bytes());
+    assert_eq!((verdict.visible_bytes, verdict.tool_calls_bytes, verdict.own_tokens()), (0, 0, 0));
+    // A non-streamed refusal is output too (Codex gate 2).
+    let refusal = r#"{"choices":[{"message":{"content":null,"refusal":"abcdefgh"}}]}"#;
+    let verdict = classify(refusal.as_bytes());
+    assert_eq!((verdict.refusal_bytes, verdict.own_tokens()), (8, 2));
+    // A repeated message: the last counts, as a last-value reader sees it (Codex gate 3).
+    let twice = r#"{"choices":[{"message":{"content":"abcdefgh"},"message":{"content":""}}]}"#;
+    assert_eq!(classify(twice.as_bytes()).own_tokens(), 0);
+    let then_null = r#"{"choices":[{"message":{"content":"abcdefgh"},"message":null}]}"#;
+    assert_eq!(classify(then_null.as_bytes()).visible_bytes, 0);
+    let two_choices =
+        r#"{"choices":[{"message":{"content":"abcd"}},{"message":{"content":"efgh"}}]}"#;
+    assert_eq!(classify(two_choices.as_bytes()).visible_bytes, 8, "each choice's message counts");
+    // A repeated key's last value counts, tool calls included (Codex gate 1).
+    let repeated = r#"{"choices":[{"message":{"tool_calls":[{"id":"c"}],"tool_calls":[]}}]}"#;
+    assert_eq!(classify(repeated.as_bytes()).tool_calls_bytes, 0);
 }

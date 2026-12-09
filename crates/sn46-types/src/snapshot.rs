@@ -237,6 +237,20 @@ impl Lacks {
         *self == Self::NONE
     }
 
+    /// The features named as a request writes them, for a refusal's message.
+    pub fn names(self) -> Vec<&'static str> {
+        let all = [
+            (self.images, "images"),
+            (self.functions, "functions"),
+            (self.logprobs, "logprobs"),
+            (self.response_format, "response_format"),
+        ];
+        let names: Vec<&'static str> =
+            all.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
+        debug_assert!(names.len() <= all.len());
+        names
+    }
+
     /// Whether a row lacking `self` refuses a request that uses `uses`.
     pub const fn refuses(self, uses: Self) -> bool {
         (self.images && uses.images)
