@@ -114,6 +114,11 @@ events! {
         SlotRecovered {
             slot: SlotId, provider: Provider,
         } => Info, "slot recovered", Class::Ignore, 20;
+        /// A slot's first tokens came late too often: it is tried after the healthy slots and
+        /// keeps no conversation until `secs` have passed.
+        SlotDegraded {
+            slot: SlotId, provider: Provider, late: u32, samples: u32, secs: u32,
+        } => Warn, "slot degraded", routine(60), 20;
         /// No usable slot had room.
         NoCapacity {
             in_flight: u32, usable_slots: u32,

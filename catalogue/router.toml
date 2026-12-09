@@ -128,6 +128,12 @@ field = "event=SlotRecovered"
 class = "ignore"
 
 [[rule]]
+starts = "slot degraded"
+field = "event=SlotDegraded"
+class = "routine"
+floor = 60
+
+[[rule]]
 starts = "no slot has capacity"
 field = "event=NoCapacity"
 class = "routine"
