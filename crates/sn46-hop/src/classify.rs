@@ -472,7 +472,8 @@ struct DeltaText {
     content: u32,
     reasoning_content: Option<u32>,
     reasoning: Option<u32>,
-    /// `refusal` text, every occurrence (no schema key of ours, so a repeat is not refused).
+    /// `refusal` text, the last occurrence: a repeat is not refused (no schema key of ours), and
+    /// a client reading the event keeps the last value, so only that one is output.
     refusal: u32,
 }
 
@@ -600,11 +601,13 @@ fn delta_member<E: Editor>(
         b"tool_calls" => return tool_calls(d, at, text, walk, editor),
         b"refusal" => {
             let end = json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(4))?;
-            if let Some(quoted) = json::string(d, at) {
-                let inner = d.get(at.checked_add(1)?..quoted.end.checked_sub(1)?)?;
-                let bytes = json::text_bytes(inner, quoted.escaped);
-                text.refusal = text.refusal.saturating_add(bytes);
-            }
+            text.refusal = match json::string(d, at) {
+                Some(quoted) => {
+                    let inner = d.get(at.checked_add(1)?..quoted.end.checked_sub(1)?)?;
+                    json::text_bytes(inner, quoted.escaped)
+                }
+                None => 0,
+            };
             return Some(end);
         }
         _ => return json::skip(d, at, EVENT_DEPTH_MAX.saturating_sub(4)),
