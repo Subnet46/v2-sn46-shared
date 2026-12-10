@@ -30,6 +30,21 @@ pub const ENVELOPE_HEADER: &str = "x-sn46-envelope";
 /// The router's signature over the envelope's bytes (or over a completions query), hex.
 pub const SIGNATURE_HEADER: &str = "x-sn46-signature";
 
+/// The conversation's key on a chat attempt, 16 lower-case hex digits (ADR 0031): the proxy keeps
+/// a conversation on one provider key of its group. Outside the envelope and unsigned: it moves
+/// no money and names no slot, and a proxy that does not know it ignores it.
+pub const CONVERSATION_HEADER: &str = "x-sn46-conversation";
+
+/// The value of [`CONVERSATION_HEADER`] for `key`.
+pub fn conversation_value(key: u64) -> String {
+    hex(&key.to_be_bytes())
+}
+
+/// The key a [`CONVERSATION_HEADER`] value names; `None` for anything but 16 hex digits.
+pub fn conversation_of(value: &[u8]) -> Option<u64> {
+    unhex::<8>(value).map(u64::from_be_bytes)
+}
+
 /// The HTTP status of a [`ProviderFault`].
 pub const PROVIDER_FAULT_STATUS: u16 = 502;
 
@@ -206,6 +221,19 @@ mod tests {
     use super::*;
     use crate::kit::{Kit, Seeds};
     use sn46_types::ids::UnixSecs;
+
+    #[test]
+    fn a_conversation_key_round_trips_and_anything_else_is_no_key() {
+        assert_eq!(conversation_value(0x0123_4567_89ab_cdef), "0123456789abcdef");
+        for key in [0, 1, u64::MAX, 0x0123_4567_89ab_cdef] {
+            assert_eq!(conversation_of(conversation_value(key).as_bytes()), Some(key));
+        }
+        for bad in
+            ["", "0123456789abcde", "0123456789abcdef0", "0123456789abcdeg", "+123456789abcdef"]
+        {
+            assert_eq!(conversation_of(bad.as_bytes()), None, "{bad}");
+        }
+    }
 
     #[test]
     fn hex_round_trips_and_refuses_bad_digits_and_lengths() {
