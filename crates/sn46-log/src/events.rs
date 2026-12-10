@@ -360,6 +360,35 @@ events! {
             "payee hotkey belongs to the owner coldkey",
             serious(Severity::Critical, "payee_ownership"),
             1;
+        /// The price check read a model's catalogue prices: how many cost rows it changed.
+        PricesRead {
+            model: Model, providers: u32, changed: u32,
+        } => Info, "provider prices read", Class::Ignore, 5;
+        /// A provider's catalogue could not be read or held no usable price, or the card with
+        /// the prices read could not be loaded (no provider): the rows stay as they are.
+        PriceReadFailed {
+            provider: Opt<Provider>, model: Opt<Model>, why: &'static str,
+        } => Error,
+            "provider price read failed",
+            serious(Severity::Warning, "price_read"),
+            5;
+        /// A cost-plus card's cost row moved to the catalogue price (`held`: a move past the step
+        /// limit, loaded once it held for several checks). Units per token type.
+        CostRowLoaded {
+            model: Model, version: u32, provider: Provider, token: &'static str, from: u64,
+            to: u64, held: bool,
+        } => Info, "cost row loaded", routine(40), 20;
+        /// A catalogue price that needs Niki: past the step limit (`step`, row kept, `token` the
+        /// token type), past the customer price with the top bonus at the traffic mix (`gate`,
+        /// row kept), or past a reference rate (`gate_reference`, nothing loaded); for both gates
+        /// `token` is `blend`, `from` the allowed blend and `to` the cost's.
+        CostRowFlagged {
+            model: Model, provider: Provider, token: &'static str, from: u64, to: u64,
+            why: &'static str,
+        } => Error,
+            "provider price needs a look",
+            serious(Severity::Warning, "price_move"),
+            20;
     }
 }
 

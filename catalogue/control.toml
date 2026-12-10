@@ -99,3 +99,28 @@ field = "event=PayeeOwnedByOwner"
 class = "serious"
 severity = "critical"
 check = "payee_ownership"
+
+[[rule]]
+starts = "provider prices read"
+field = "event=PricesRead"
+class = "ignore"
+
+[[rule]]
+starts = "provider price read failed"
+field = "event=PriceReadFailed"
+class = "serious"
+severity = "warning"
+check = "price_read"
+
+[[rule]]
+starts = "cost row loaded"
+field = "event=CostRowLoaded"
+class = "routine"
+floor = 40
+
+[[rule]]
+starts = "provider price needs a look"
+field = "event=CostRowFlagged"
+class = "serious"
+severity = "warning"
+check = "price_move"
