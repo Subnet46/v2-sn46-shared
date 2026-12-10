@@ -134,6 +134,17 @@ class = "routine"
 floor = 60
 
 [[rule]]
+starts = "provider reading speed moved"
+field = "event=SpreadMoved"
+class = "ignore"
+
+[[rule]]
+starts = "provider limited"
+field = "event=ProviderLimited"
+class = "routine"
+floor = 60
+
+[[rule]]
 starts = "no slot has capacity"
 field = "event=NoCapacity"
 class = "routine"
