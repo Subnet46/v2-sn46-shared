@@ -122,6 +122,19 @@ field = "event=SecondSubmitterHeartbeat"
 class = "ignore"
 
 [[rule]]
+starts = "weight row waits"
+field = "event=RowWaits"
+class = "routine"
+floor = 30
+
+[[rule]]
+starts = "weight row parked unsent"
+field = "event=PlanParked"
+class = "serious"
+severity = "warning"
+check = "plan_parked"
+
+[[rule]]
 starts = "epoch watermark recorded"
 field = "event=WatermarkRecorded"
 class = "ignore"

@@ -453,6 +453,17 @@ events! {
         SecondSubmitterHeartbeat {
             head: Block, primary_seen_blocks_ago: u32,
         } => Info, "watchdog heartbeat", Class::Ignore, 1;
+        /// A row was not sent this tick and waits for the next: the chain refused it inside the
+        /// rate limit (`rate_limit`), or no reveal round is left before the epoch ends
+        /// (`too_late_to_commit`). `row` is `plan` or `burn`.
+        RowWaits {
+            row: &'static str, why: &'static str,
+        } => Warn, "weight row waits", routine(30), 20;
+        /// A closed epoch's row was never sent: its epoch passed first. Its claims carry over and
+        /// the burn row covers the epoch, so no miner is paid for it now.
+        PlanParked {
+            epoch: EpochId,
+        } => Error, "weight row parked unsent", serious(Severity::Warning, "plan_parked"), 1;
         /// An epoch's watermark was recorded at close.
         WatermarkRecorded {
             epoch: EpochId, to_seq: u64,
