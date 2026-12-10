@@ -13,6 +13,11 @@ pub enum SlotHealth {
     Suspect {
         consecutive_failures: u32,
     },
+    /// Late first tokens of late: still usable, tried after healthy slots until the given time,
+    /// and not kept as a conversation's home.
+    Degraded {
+        until: UnixMillis,
+    },
     /// Skipped until the given time (429, timeout, account refused).
     Cooling {
         until: UnixMillis,
@@ -31,7 +36,7 @@ pub enum SlotHealth {
 impl SlotHealth {
     pub fn usable(&self, now: UnixMillis) -> bool {
         match self {
-            Self::Healthy | Self::Suspect { .. } => true,
+            Self::Healthy | Self::Suspect { .. } | Self::Degraded { .. } => true,
             Self::Cooling { until } | Self::Probing { until } => *until <= now,
             Self::Draining | Self::Unattested => false,
         }

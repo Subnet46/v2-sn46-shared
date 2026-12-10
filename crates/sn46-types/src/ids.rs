@@ -416,6 +416,19 @@ impl Model {
     }
 }
 
+/// The first-token wait past which a customer's client gives up (production, 8 Dec: hang-ups at
+/// 6 to 8 s): a first token later than this plus [`Model::prefill_ms`] of the uncached prompt is
+/// late, and the router counts it against the slot.
+pub const LATE_FIRST_TOKEN_BASE_MS: u64 = 6_000;
+
+impl Model {
+    /// The latest first token the router does not count against a slot, for `uncached_tokens`
+    /// prompt tokens to read: [`LATE_FIRST_TOKEN_BASE_MS`] plus their prefill.
+    pub const fn late_first_token_ms(self, uncached_tokens: u64) -> u64 {
+        LATE_FIRST_TOKEN_BASE_MS.saturating_add(self.prefill_ms(uncached_tokens))
+    }
+}
+
 crate::static_check!(
     Model::DeepSeekV41Flash.prefill_tokens_per_ms() > 0
         && Model::Glm53Flash.prefill_tokens_per_ms() > 0
@@ -716,6 +729,17 @@ mod tests {
         // The same prompt almost all cached leaves only the base: 15 s means it queued.
         assert!(m.slow_first_token_ms(4_000) < 15_000);
         assert_eq!(m.slow_first_token_ms(0), SLOW_FIRST_TOKEN_BASE_MS);
+    }
+
+    #[test]
+    fn a_first_token_is_late_past_the_base_and_the_prefill_of_what_is_not_cached() {
+        let m = Model::DeepSeekV41Flash;
+        // A cached 131,000-token prompt answered in 4.3 s (a healthy slot's p90) is in time.
+        assert!(m.late_first_token_ms(0) > 4_300);
+        assert_eq!(m.late_first_token_ms(0), LATE_FIRST_TOKEN_BASE_MS);
+        // The same prompt with nothing cached may take its prefill on top: 13.1 s more.
+        assert_eq!(m.late_first_token_ms(131_000), 19_100);
+        assert!(m.late_first_token_ms(u64::MAX) >= LATE_FIRST_TOKEN_BASE_MS);
     }
 
     #[test]
