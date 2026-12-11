@@ -318,7 +318,10 @@ impl Model {
             Self::DeepSeekV41Flash => {
                 &["deepseek/deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017"]
             }
-            Self::Glm53Flash => &["z-ai/glm-5.3-flash", "glm-5.3-flash"],
+            // The id the v1 platform served GLM under; its customers' clients still send it.
+            Self::Glm53Flash => {
+                &["z-ai/glm-5.3-flash", "glm-5.3-flash", "orcarouter/GLM-5.3-Flash-Uncensored-FP8"]
+            }
             Self::KimiK31Pro => &["moonshotai/kimi-k3.1-pro", "kimi-k3.1-pro"],
             Self::Qwen38_27b => &["qwen/qwen3.8-27b", "qwen3.8-27b"],
         }
@@ -769,6 +772,10 @@ mod tests {
     fn models_and_providers_are_closed_sets() {
         assert_eq!(Model::from_request("deepseek-v4.1-flash-1017"), Some(Model::DeepSeekV41Flash));
         assert_eq!(Model::from_request("gpt-9"), None);
+        assert_eq!(
+            Model::from_request("orcarouter/GLM-5.3-Flash-Uncensored-FP8"),
+            Some(Model::Glm53Flash)
+        );
         assert_eq!(Provider::parse("surplus"), Some(Provider::Surplus));
         assert_eq!(Provider::parse("http://evil"), None);
         assert_eq!(
