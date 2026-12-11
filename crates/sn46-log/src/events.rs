@@ -119,6 +119,16 @@ events! {
         SlotDegraded {
             slot: SlotId, provider: Provider, late: u32, samples: u32, secs: u32,
         } => Warn, "slot degraded", routine(60), 20;
+        /// The reading speed measured for a provider on a model moved by a tenth or more:
+        /// which prompts it is expected to answer in time follows it.
+        SpreadMoved {
+            provider: Provider, model: Model, before: u32, tokens_per_ms: u32,
+        } => Info, "provider reading speed moved", Class::Ignore, 20;
+        /// A provider's first tokens came late too often for a model: the router lets it carry
+        /// `limit` requests, on every miner's keys together, and more as it keeps up.
+        ProviderLimited {
+            provider: Provider, model: Model, before: Opt<u32>, limit: u32, late: u32, samples: u32,
+        } => Warn, "provider limited", routine(60), 20;
         /// No usable slot had room.
         NoCapacity {
             in_flight: u32, usable_slots: u32,
