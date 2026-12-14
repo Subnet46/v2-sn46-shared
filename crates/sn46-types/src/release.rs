@@ -342,6 +342,88 @@ impl Want<'_> {
     }
 }
 
+/// When a release's time has come for an updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// Whatever its `not_before` (an operator's `--now`).
+    Any,
+    /// Once `not_before` plus the updater's own delay has passed at `now`.
+    At { now: UnixSecs, delay_secs: u64 },
+}
+
+impl Due {
+    fn has_come(self, record: &ReleaseRecord) -> bool {
+        match self {
+            Self::Any => true,
+            Self::At { now, delay_secs } => {
+                u64::from(record.not_before.get()).saturating_add(delay_secs)
+                    <= u64::from(now.get())
+            }
+        }
+    }
+}
+
+/// The records of one component and build that the fleet root signed, releases and revocations:
+/// what an updater chooses from and learns revocations by. Only [`Want::verified`] makes one, so
+/// a record that is in it was checked. What an updater remembers between rounds (the versions it
+/// saw revoked, the ones that failed on its host) is its own and comes in through `eligible`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Verified(Vec<ReleaseRecord>);
+
+impl Want<'_> {
+    /// The records of `records` that are ours and that the root signed. The carrier they came in
+    /// (control's snapshot, its delegation, its version) vouches for none of them and is not
+    /// asked: an unsigned or forged record is left out, whatever carried it.
+    ///
+    /// More than [`RELEASES_MAX`] records are no snapshot's and none of them is taken: the first
+    /// 64 alone could hold a release without the revocation that follows them.
+    pub fn verified(
+        &self,
+        records: &[SignedRelease],
+        verify: impl SignatureCheck + Copy,
+    ) -> Verified {
+        if records.len() > RELEASES_MAX {
+            return Verified::default();
+        }
+        let ours: Vec<ReleaseRecord> =
+            records.iter().filter(|s| self.ours(s, verify)).map(|s| s.record.clone()).collect();
+        debug_assert!(ours.len() <= RELEASES_MAX);
+        debug_assert!(ours.iter().all(|r| r.dev == self.dev && r.component == self.component));
+        Verified(ours)
+    }
+}
+
+impl Verified {
+    pub fn records(&self) -> &[ReleaseRecord] {
+        &self.0
+    }
+
+    /// The versions a revocation names.
+    pub fn revoked(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().filter(|r| r.kind == ReleaseKind::Revoke).map(|r| r.version)
+    }
+
+    /// The release of `version`, if these records carry it.
+    pub fn release(&self, version: u32) -> Option<&ReleaseRecord> {
+        self.0.iter().find(|r| r.kind == ReleaseKind::Release && r.version == version)
+    }
+
+    /// The newest release that is `due`, that no revocation here names and that `eligible` lets
+    /// through (the updater's own memory: revocations seen before, versions that failed).
+    pub fn newest(&self, due: Due, eligible: impl Fn(u32) -> bool) -> Option<&ReleaseRecord> {
+        let chosen = self
+            .0
+            .iter()
+            .filter(|r| r.kind == ReleaseKind::Release)
+            .filter(|r| due.has_come(r))
+            .filter(|r| !self.revoked().any(|v| v == r.version))
+            .filter(|r| eligible(r.version))
+            .max_by_key(|r| r.version);
+        debug_assert!(chosen.is_none_or(|r| r.kind == ReleaseKind::Release));
+        chosen
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +558,53 @@ mod tests {
         assert_eq!(want.choose(&records, UnixSecs::new(50), verify), None, "not before its time");
         let proxy = Want { component: Component::Proxy, ..want };
         assert_eq!(proxy.choose(&records, now, verify), None);
+    }
+
+    #[test]
+    fn verified_keeps_only_what_the_root_signed_for_this_build_and_chooses_among_it() {
+        let mut forged = signed(validator(9, false));
+        forged.signature[0] ^= 1;
+        let records = vec![
+            signed(validator(1, false)),
+            signed(validator(2, false)),
+            signed(validator(3, false)),
+            signed(revoke(3)),
+            forged,
+            signed(validator(7, true)),
+        ];
+        let want = Want { component: Component::Validator, dev: false, root: &ROOT };
+        let ours = want.verified(&records, verify);
+        assert_eq!(ours.records().len(), 4, "9 forged and 7 dev are left out");
+        assert_eq!(ours.revoked().collect::<Vec<_>>(), vec![3]);
+        assert!(ours.release(9).is_none() && ours.release(2).is_some());
+        let at = |now, delay_secs| Due::At { now: UnixSecs::new(now), delay_secs };
+        let newest = |due, floor: u32| ours.newest(due, |v| v > floor).map(ReleaseRecord::version);
+        assert_eq!(newest(at(200, 0), 0), Some(2), "3 is revoked here");
+        assert_eq!(newest(at(200, 0), 2), None, "the updater's own memory rules 2 out");
+        assert_eq!(newest(at(150, 60), 0), None, "not before its time plus the delay");
+        assert_eq!(newest(at(160, 60), 0), Some(2));
+        assert_eq!(newest(Due::Any, 0), Some(2), "an operator's --now skips the time only");
+        let proxy = Want { component: Component::Proxy, ..want };
+        assert!(proxy.verified(&records, verify).records().is_empty());
+    }
+
+    #[test]
+    fn more_records_than_a_snapshot_carries_are_refused_whole_not_cut_before_a_revocation() {
+        let want = Want { component: Component::Validator, dev: false, root: &ROOT };
+        let releases = |n: u32| (1..=n).map(|v| signed(validator(v, false))).collect::<Vec<_>>();
+        // At the bound: 63 releases and the revocation of the first, which is so never chosen.
+        let mut records = releases(63);
+        records.push(signed(revoke(63)));
+        assert_eq!(records.len(), RELEASES_MAX);
+        let ours = want.verified(&records, verify);
+        assert_eq!(ours.records().len(), RELEASES_MAX);
+        assert_eq!(ours.newest(Due::Any, |_| true).map(ReleaseRecord::version), Some(62));
+        // One over, the revocation last: cut at the bound, release 64 would be installable.
+        let mut records = releases(64);
+        records.push(signed(revoke(64)));
+        let ours = want.verified(&records, verify);
+        assert!(ours.records().is_empty(), "none is taken");
+        assert_eq!(ours.newest(Due::Any, |_| true), None);
     }
 
     #[test]
