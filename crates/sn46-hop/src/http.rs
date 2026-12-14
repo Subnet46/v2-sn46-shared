@@ -174,8 +174,7 @@ impl AttestationDoc {
     }
 }
 
-/// Most bytes of a provider's message the proxy passes on, already scrubbed.
-pub const FAULT_MESSAGE_BYTES_MAX: usize = 512;
+pub use crate::limits::FAULT_MESSAGE_BYTES_MAX;
 
 /// The provider answered with an error status before any answer byte: its status and its
 /// message, scrubbed of provider names and keys. Sent with [`PROVIDER_FAULT_STATUS`]; the router

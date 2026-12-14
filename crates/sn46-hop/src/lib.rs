@@ -8,6 +8,8 @@
 //! - [`tap`]: the per-stream totals and the router's reader of a hop stream.
 //! - [`format`]: `sn46-first`, `sn46-meta v1`, the refusal bodies, `/v1/state` and the completion
 //!   query and pages.
+//! - [`limits`]: the windows, the envelope's life, the upload deadline and the fault message's
+//!   size, once for both ends.
 //! - [`http`]: the paths, headers, chain bytes, attestation document and provider-fault body the
 //!   hop travels in over HTTP/2.
 //! - [`crypto`]: SHA-256 and ed25519, from aws-lc-rs, the one crypto provider (ADR 0020).
@@ -28,6 +30,7 @@ pub mod format;
 pub mod http;
 #[cfg(any(test, feature = "dev"))]
 pub mod kit;
+pub mod limits;
 pub mod replay;
 pub mod signed;
 pub mod sse;
