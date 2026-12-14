@@ -313,6 +313,20 @@ const BP_ONE: u64 = 10_000;
 pub const COST_ROWS: usize = crate::ids::PROVIDERS_REAL + 1;
 
 crate::static_check!(BONUS_MIN_BP <= BONUS_MAX_BP, "the bonus band is not empty");
+
+/// The largest reference rate per token a card may pay under the customer `price` per token, both
+/// in units: with the largest bonus on top it is still at most the price,
+/// `floor(price x 10_000 / (10_000 + BONUS_MAX_BP))`. The one statement of the rule
+/// [`RateCard::reference`] holds every token kind to.
+pub fn reference_rate_max(price: u64) -> u64 {
+    let with_bonus = u128::from(BP_ONE.saturating_add(BONUS_MAX_BP));
+    let max = u128::from(price)
+        .saturating_mul(u128::from(BP_ONE))
+        .checked_div(with_bonus)
+        .map_or(0, |max| u64::try_from(max).unwrap_or(u64::MAX));
+    debug_assert!(max <= price, "a bonus never lowers what a rate costs");
+    max
+}
 crate::static_check!(BONUS_MAX_BP <= BP_ONE, "a bonus is at most 100%");
 
 /// The bonus over cost for a speed step, in basis points: linear from `BONUS_MIN_BP` at the
@@ -540,13 +554,9 @@ impl RateCard {
         if rate.is_zero() {
             return Err(RateError::ZeroPayout);
         }
-        let fits = |r: u64, p: u64| {
-            u128::from(r).saturating_mul(u128::from(BP_ONE.saturating_add(BONUS_MAX_BP)))
-                <= u128::from(p).saturating_mul(u128::from(BP_ONE))
-        };
-        let within = fits(rate.prompt, price.prompt)
-            && fits(rate.cached, price.cached)
-            && fits(rate.completion, price.completion);
+        let within = rate.prompt <= reference_rate_max(price.prompt)
+            && rate.cached <= reference_rate_max(price.cached)
+            && rate.completion <= reference_rate_max(price.completion);
         if !within {
             return Err(RateError::ReferenceAbovePrice);
         }
@@ -852,6 +862,35 @@ mod tests {
 
     fn counts(prompt: u64, cached: u64, completion: u64) -> Tokens {
         Tokens::new(TokenCounts { prompt, cached, completion, reasoning: 0 }).unwrap()
+    }
+
+    #[test]
+    fn every_rate_up_to_the_reference_maximum_makes_a_card_and_the_next_one_does_not() {
+        let (v, m) = (RateVersion::new(3), Model::DeepSeekV41Flash);
+        let cost = [(Provider::Engy, Rate::new(PerToken { prompt: 1, cached: 1, completion: 1 }))];
+        let cost = cost.map(|(provider, rate)| (provider, rate.unwrap()));
+        let card = |price: u64, rate: u64| {
+            let all = |each| PerToken { prompt: each, cached: each, completion: each };
+            let (price, rate) = (Rate::new(all(price)).unwrap(), Rate::new(all(rate)).unwrap());
+            RateCard::reference(v, m, price, rate, &cost)
+        };
+        assert_eq!(reference_rate_max(3_000), 2_500, "2,500 x 1.2 = 3,000");
+        assert_eq!(reference_rate_max(54), 45);
+        assert_eq!(
+            (reference_rate_max(0), reference_rate_max(1), reference_rate_max(2)),
+            (0, 0, 1)
+        );
+        assert_eq!(reference_rate_max(u64::MAX), u64::MAX / 6 * 5 + 2, "no overflow at the top");
+        let dearest = 10_000_000;
+        for price in (1..=600).chain([2_999, 3_000, 3_001, 12_000, dearest - 1, dearest]) {
+            let max = reference_rate_max(price);
+            // A rate of nothing is no card at all, whatever the price.
+            let rates = if price <= 600 { 1..=max } else { max.max(1)..=max };
+            for rate in rates {
+                assert!(card(price, rate).is_ok(), "{rate} under {price}");
+            }
+            assert_eq!(card(price, max + 1), Err(RateError::ReferenceAbovePrice), "{price}");
+        }
     }
 
     #[test]
