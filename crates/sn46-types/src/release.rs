@@ -20,7 +20,7 @@ pub const RELEASES_MAX: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Component {
-    /// The signer binary on the validator host.
+    /// The validator's release: its signer, auditor and updater, one tarball per target.
     Validator,
     /// The miner proxy image in the Phala CVM.
     Proxy,
@@ -60,7 +60,10 @@ pub enum ReleaseError {
     Malformed,
     #[error("version 0 is not a version")]
     Version,
-    #[error("a validator release needs an https URL; a proxy release or a revocation has none")]
+    #[error(
+        "a validator release needs an https download base ending in /; a proxy release or a \
+         revocation has no URL"
+    )]
     Url,
     #[error("a release names the wrong digests for its component")]
     Digest,
@@ -79,11 +82,14 @@ pub struct ReleaseRecord {
     version: u32,
     git_rev: [u8; 20],
     not_before: UnixSecs,
-    /// Validator: sha256 of the binary. Proxy: the image `@sha256` digest. Zero on a revocation.
+    /// Validator: sha256 of the release's `SHA256SUMS`, which names each target's tarball by its
+    /// sha256, so one signature covers every target. Proxy: the image `@sha256` digest. Zero on a
+    /// revocation.
     artifact: [u8; 32],
     /// Proxy: sha256 of the app compose the image runs under. Zero otherwise.
     compose: [u8; 32],
-    /// Validator only: where the binary is downloaded from.
+    /// Validator only: the release's download base, ending in `/`; `SHA256SUMS` and the tarballs
+    /// are under it.
     url: String,
 }
 
@@ -128,6 +134,7 @@ impl ReleaseRecord {
                 self.url.len() <= RELEASE_URL_BYTES_MAX
                     && self.url.starts_with("https://")
                     && self.url.len() > "https://".len()
+                    && self.url.ends_with('/')
                     && self.url.bytes().all(|b| b.is_ascii_graphic())
             }
             _ => self.url.is_empty(),
@@ -362,7 +369,7 @@ mod tests {
             not_before: UnixSecs::new(100),
             artifact: [2; 32],
             compose: [0; 32],
-            url: format!("https://releases.example/sn46-signer-{version}"),
+            url: format!("https://releases.example/v{version}/"),
         })
         .unwrap()
     }
@@ -420,8 +427,31 @@ mod tests {
         p.compose = [0; 32];
         p.url = "http://insecure".into();
         assert_eq!(ReleaseRecord::new(p.clone()), Err(ReleaseError::Url));
+        p.url = "https://releases.example/v1".into();
+        assert_eq!(ReleaseRecord::new(p.clone()), Err(ReleaseError::Url), "a base ends in /");
+        p.url = "https://releases.example/v1/".into();
+        assert!(ReleaseRecord::new(p.clone()).is_ok());
         p.version = 0;
         assert_eq!(ReleaseRecord::new(p), Err(ReleaseError::Version));
+    }
+
+    /// The first validator record the fleet root signed and control published (release 108), as
+    /// its bytes stand: a download base ending in `/`, as every one since. It must read for ever.
+    #[test]
+    fn a_published_validator_record_reads_under_the_download_base_rule() {
+        let hex = "534e343652454c310101000000006c4f113e13d0fe97e29d040ed8866f2c4b2cba1a9a6b1425\
+                   82212d9df7407d57f6f51a120720095275d61a1f24b2a64040c06486674587a8ee0000000000\
+                   000000000000000000000000000000000000000000000000000000004768747470733a2f2f67\
+                   69746875622e636f6d2f5375626e657434362f76322d736e34362d76616c696461746f722f72\
+                   656c65617365732f646f776e6c6f61642f76302e312e382f";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect();
+        let record = ReleaseRecord::from_bytes(&bytes).unwrap();
+        assert_eq!((record.component(), record.version()), (Component::Validator, 108));
+        assert!(record.url().ends_with("/releases/download/v0.1.8/"));
+        assert_eq!(record.to_bytes(), bytes);
     }
 
     #[test]
