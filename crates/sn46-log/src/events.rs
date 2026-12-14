@@ -496,6 +496,32 @@ events! {
         WatermarkRecorded {
             epoch: EpochId, to_seq: u64,
         } => Info, "epoch watermark recorded", Class::Ignore, 1;
+        /// Settling a paid epoch against the chain's credits failed, for a reason other than
+        /// the node not answering (`ChainUnavailable`): its payout lines are not stored and the
+        /// next close waits for them. Retried every tick. `why` is one word of the signer's
+        /// closed set, here and in the three events below.
+        SettleFailed {
+            epoch: EpochId, why: &'static str, detail: Detail,
+        } => Error, "epoch settle failed", serious(Severity::Warning, "epoch_settle"), 1;
+        /// Closing an epoch into a summary failed: no row can be built for it, the burn row
+        /// goes instead and the next close covers its work. Retried every tick.
+        CloseFailed {
+            epoch: EpochId, why: &'static str, detail: Detail,
+        } => Error, "epoch close failed", serious(Severity::Critical, "epoch_close"), 1;
+        /// The signer has no signed ok for a summary: the auditor refused it, did not answer or
+        /// answered something unreadable. The burn row stays (ADR 0009).
+        AuditFailed {
+            epoch: EpochId, why: &'static str, detail: Detail,
+        } => Error, "summary audit not passed", serious(Severity::Critical, "epoch_audit"), 1;
+        /// An audited row could not be sent, before any question of it landing (`NotLanded`).
+        SendFailed {
+            epoch: EpochId, why: &'static str, detail: Detail,
+        } => Error, "weight row send failed", serious(Severity::Critical, "weights_send"), 1;
+        /// A close is due and waits for something that is not a failure yet (the epoch's
+        /// watermark, a price quote): one line a tick, so the floor is five minutes of ticks.
+        CloseWaiting {
+            epoch: EpochId, why: &'static str,
+        } => Info, "epoch close waiting", routine(150), 1;
     }
 }
 

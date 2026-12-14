@@ -125,3 +125,37 @@ class = "ignore"
 starts = "epoch watermark recorded"
 field = "event=WatermarkRecorded"
 class = "ignore"
+
+[[rule]]
+starts = "epoch settle failed"
+field = "event=SettleFailed"
+class = "serious"
+severity = "warning"
+check = "epoch_settle"
+
+[[rule]]
+starts = "epoch close failed"
+field = "event=CloseFailed"
+class = "serious"
+severity = "critical"
+check = "epoch_close"
+
+[[rule]]
+starts = "summary audit not passed"
+field = "event=AuditFailed"
+class = "serious"
+severity = "critical"
+check = "epoch_audit"
+
+[[rule]]
+starts = "weight row send failed"
+field = "event=SendFailed"
+class = "serious"
+severity = "critical"
+check = "weights_send"
+
+[[rule]]
+starts = "epoch close waiting"
+field = "event=CloseWaiting"
+class = "routine"
+floor = 150
