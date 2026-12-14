@@ -32,7 +32,7 @@ use sn46_types::outcome::AttemptFailure;
 mod common;
 use common::old_router::{
     ACCOUNT, BUSY, Did, Kind, TIMEOUT, Today, UNAVAILABLE, assert_read_as_before, new_reader,
-    old_full_numbers, old_reader, old_refusal, reads, rejected, splits,
+    old_full_numbers, old_reader, old_refusal, reads, rejected, splits, wanted_reader,
 };
 
 const HEADS: &str = include_str!("fixtures/hop/heads.tsv");
@@ -771,6 +771,34 @@ fn a_meta_of_another_version_is_incomplete_and_the_last_readable_meta_stands() {
     let old = old_reader(true, &[&sent]);
     assert!(matches!(old.last(), Some(Did::Report { meta, .. }) if *meta == later));
     assert_eq!(new_reader(true, &[&sent]), old);
+}
+
+/// The old reader stands here as it was, not as today's parser reads: it took a meta spelled
+/// with positional arrays, and the one change made since on purpose is named beside it.
+#[test]
+fn a_meta_spelled_with_an_array_was_a_report_to_the_old_reader_and_is_none_now() {
+    let array = b": sn46-meta v1 [null,null,false,null,[0,0,0,0,0,false,0,0],[0,0,0]]\n\n";
+    let old = old_reader(true, &[array]);
+    assert!(matches!(old[..], [Did::Report { raw: None, .. }]), "no object to keep: {old:?}");
+    assert_eq!(wanted_reader(true, &[array]), (vec![Did::Broken], true));
+    assert_eq!(new_reader(true, &[array]), vec![Did::Broken]);
+    assert_read_as_before(true, array, &[array]);
+    // An array inside the object, after a meta that reads: the old reader kept the last, with
+    // its numbers; now the one that reads stands.
+    let meta = captured_meta(true, "deepseek-ai/DeepSeek-V4.1-Flash", Some("stop"));
+    let line = meta.to_line().unwrap();
+    let group = serde_json::to_string(&meta.group).unwrap();
+    let nested = String::from_utf8(line.clone()).unwrap().replace(&group, "[9,9,9]");
+    assert_ne!(nested.as_bytes(), &line[..]);
+    let sent = [&line[..], nested.as_bytes()].concat();
+    let old = old_reader(true, &[&sent]);
+    assert!(matches!(old.last(), Some(Did::Report { meta, .. }) if meta.group.id == 9));
+    let (wanted, narrowed) = wanted_reader(true, &[&sent]);
+    assert!(narrowed);
+    assert!(matches!(wanted.last(), Some(Did::Report { meta: stands, .. }) if *stands == meta));
+    assert_read_as_before(true, &sent, &[&line, nested.as_bytes()]);
+    // Without an array the two are one.
+    assert_eq!(wanted_reader(true, &[&line]), (old_reader(true, &[&line]), false));
 }
 
 /// Either reader hands on a chunk's events once the chunk is read: when an event over the limit

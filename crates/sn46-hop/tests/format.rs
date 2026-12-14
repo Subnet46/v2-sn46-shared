@@ -34,6 +34,27 @@ fn meta_round_trips_as_one_comment_block() {
     assert_eq!(hop_comment(b": keep-alive\n\n"), Ok(None));
 }
 
+/// serde's derived reader takes a struct's fields in order from an array; no proxy writes one, and
+/// the router's reader had no JSON object to keep for a canary from it.
+#[test]
+fn a_meta_spelled_as_a_positional_array_is_not_a_meta() {
+    let array = b": sn46-meta v1 [null,null,false,null,[0,0,0,0,0,false,0,0],[0,0,0]]\n\n";
+    assert_eq!(Meta::from_block(array), Err(FormatError::Malformed));
+    assert_eq!(hop_comment(array), Err(FormatError::Malformed));
+    let mut reader = sn46_hop::stream::HopReader::new();
+    reader.feed(array, |item| panic!("nothing reads from it: {item:?}")).unwrap();
+    let end = reader.end(|item| panic!("nothing reads from it: {item:?}"));
+    assert_eq!(end, Err(sn46_hop::stream::NoMeta::Incomplete));
+    // Nor is one whose group, usage or timings is spelled so.
+    let line = String::from_utf8(meta().to_line().unwrap()).unwrap();
+    let group = serde_json::to_string(&meta().group).unwrap();
+    assert!(line.contains(&group), "{line}");
+    let nested = line.replace(&group, "[7,20,3]");
+    assert_eq!(Meta::from_block(nested.as_bytes()), Err(FormatError::Malformed), "{nested}");
+    let spaced = line.replace("v1 {", "v1  {");
+    assert_eq!(Meta::from_block(spaced.as_bytes()), Ok(meta()), "an object after more space");
+}
+
 #[test]
 fn meta_refuses_unknown_missing_and_impossible() {
     let json = String::from_utf8(serde_json::to_vec(&meta()).unwrap()).unwrap();

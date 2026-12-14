@@ -158,6 +158,8 @@ pub struct Reading {
     meta_raw: Option<String>,
     output: bool,
     out: Vec<Did>,
+    /// A meta the old reader took was refused under [`Metas::ObjectsOnly`].
+    narrowed: bool,
 }
 
 impl Reading {
@@ -178,10 +180,41 @@ impl Reading {
     }
 }
 
+/// Whether the reading is the old one to the letter, or the old one with the one change made
+/// since on purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Metas {
+    /// As `format.rs` read them at that revision: the JSON went straight to serde's derived
+    /// reader, which also takes a struct's fields as a positional array.
+    AsTheyStood,
+    /// A meta whose JSON holds an array at any depth is not a meta any more: no proxy wrote one,
+    /// and the router had no JSON object to keep from it. It reads as a meta line that does not
+    /// read, which leaves an earlier meta standing.
+    ObjectsOnly,
+}
+
+/// Whether `json` holds an array at any depth: the oracle's own reading of the change, by the
+/// parsed value and not by the hop's scanner.
+fn holds_array(json: &[u8]) -> bool {
+    fn any(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Array(_) => true,
+            serde_json::Value::Object(members) => members.values().any(any),
+            _ => false,
+        }
+    }
+    serde_json::from_slice::<serde_json::Value>(json).is_ok_and(|value| any(&value))
+}
+
 /// `format.rs` `hop_comment` with `Meta::from_block` and `Meta::check` as they stood (revision
 /// 8f6e195, the one the router at 8e0f010 pinned), frozen here: the readers under test call
-/// today's, and an oracle that did too would follow every change to it.
-fn old_hop_comment(block: &[u8]) -> Result<Option<HopComment>, FormatError> {
+/// today's, and an oracle that did too would follow every change to it. `narrowed` is set when
+/// [`Metas::ObjectsOnly`] refuses a meta that stood.
+fn old_hop_comment(
+    block: &[u8],
+    metas: Metas,
+    narrowed: &mut bool,
+) -> Result<Option<HopComment>, FormatError> {
     if block == FIRST || FIRST.strip_suffix(b"\n") == Some(block) {
         return Ok(Some(HopComment::First));
     }
@@ -207,13 +240,17 @@ fn old_hop_comment(block: &[u8]) -> Result<Option<HopComment>, FormatError> {
     if !model_ok || !finish_ok {
         return Err(FormatError::Range);
     }
+    if metas == Metas::ObjectsOnly && holds_array(json) {
+        *narrowed = true;
+        return Err(FormatError::Malformed);
+    }
     Ok(Some(HopComment::Meta(meta)))
 }
 
 /// `attempt.rs` `read_event` as it stood (252-273): the comment branch and the brace split.
-fn old_read_event(stream: bool, raw: &[u8], data: Option<&[u8]>, r: &mut Reading) {
+fn old_read_event(stream: bool, metas: Metas, raw: &[u8], data: Option<&[u8]>, r: &mut Reading) {
     let Some(data) = data else {
-        match old_hop_comment(raw) {
+        match old_hop_comment(raw, metas, &mut r.narrowed) {
             Ok(Some(HopComment::Meta(meta))) => {
                 r.meta = Some(meta);
                 let text = String::from_utf8_lossy(raw);
@@ -229,25 +266,37 @@ fn old_read_event(stream: bool, raw: &[u8], data: Option<&[u8]>, r: &mut Reading
 }
 
 /// `attempt.rs` `read_stream` as it stood (211-250), the body's frames given as `chunks`.
-pub fn old_reader(stream: bool, chunks: &[&[u8]]) -> Vec<Did> {
+fn old_read_stream(stream: bool, metas: Metas, chunks: &[&[u8]]) -> (Vec<Did>, bool) {
     let mut splitter = Splitter::new(EVENT_BYTES_MAX);
     let mut reading = Reading::default();
     let mut sent = Vec::new();
     for chunk in chunks {
-        let split = splitter.feed(chunk, |e| old_read_event(stream, e.raw, e.data, &mut reading));
+        let split =
+            splitter.feed(chunk, |e| old_read_event(stream, metas, e.raw, e.data, &mut reading));
         if split.is_err() {
             sent.push(Did::Broken);
-            return sent;
+            return (sent, reading.narrowed);
         }
         sent.append(&mut reading.out);
     }
-    let _ = splitter.finish(|e| old_read_event(stream, e.raw, e.data, &mut reading));
+    let _ = splitter.finish(|e| old_read_event(stream, metas, e.raw, e.data, &mut reading));
     sent.append(&mut reading.out);
     sent.push(match reading.meta.take() {
         Some(meta) => Did::Report { meta, raw: reading.meta_raw.take() },
         None => Did::Broken,
     });
-    sent
+    (sent, reading.narrowed)
+}
+
+/// What the router's reader did with these chunks, to the letter.
+pub fn old_reader(stream: bool, chunks: &[&[u8]]) -> Vec<Did> {
+    old_read_stream(stream, Metas::AsTheyStood, chunks).0
+}
+
+/// What the new reader is held to: the old reading with the one change made on purpose
+/// ([`Metas::ObjectsOnly`]), and whether that change made a difference on these chunks.
+pub fn wanted_reader(stream: bool, chunks: &[&[u8]]) -> (Vec<Did>, bool) {
+    old_read_stream(stream, Metas::ObjectsOnly, chunks)
 }
 
 /// Whether no event of `bytes` is over the reader's limit.
@@ -258,12 +307,14 @@ pub fn splits(bytes: &[u8]) -> bool {
 /// Holds the new reader to the old one on `bytes`, read in the chunks `cut` and whole.
 pub fn assert_read_as_before(stream: bool, bytes: &[u8], cut: &[&[u8]]) {
     let old = old_reader(stream, cut);
-    assert_eq!(new_reader(stream, cut), old);
+    let (wanted, narrowed) = wanted_reader(stream, cut);
+    assert!(narrowed || wanted == old, "only a meta with an array is read differently");
+    assert_eq!(new_reader(stream, cut), wanted);
     // Read whole it is the same, unless an event over the limit breaks the stream: either reader
     // hands on what a chunk completed once that chunk is read, so what comes out before the
     // break goes by the chunks, for both alike.
     if splits(bytes) {
-        assert_eq!(new_reader(stream, &[bytes]), old);
+        assert_eq!(new_reader(stream, &[bytes]), wanted);
     }
 }
 
