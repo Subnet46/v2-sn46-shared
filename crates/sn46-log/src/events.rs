@@ -418,7 +418,8 @@ events! {
             hotkey: Hotkey, generation: u64,
         } => Info, "validator keys bound", routine(20), 20;
         /// The ledger endpoint refused a request (`why`: `unsigned`, `time`, `no binding`,
-        /// `signature`, `permit`, `no metagraph`, `role`, `rate`, `route`, `body`, `generation`).
+        /// `signature`, `permit`, `no metagraph`, `role`, `rate`, `route`, `body`, `generation`,
+        /// `ledger`).
         LedgerRequestRefused {
             hotkey: Opt<Hotkey>, why: &'static str,
         } => Warn, "ledger endpoint refused a request", routine(60), 20;
