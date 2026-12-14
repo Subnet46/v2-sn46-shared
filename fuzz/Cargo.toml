@@ -130,3 +130,15 @@ path = "fuzz_targets/release.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hop_head"
+path = "fuzz_targets/hop_head.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hop_stream"
+path = "fuzz_targets/hop_stream.rs"
+test = false
+doc = false
