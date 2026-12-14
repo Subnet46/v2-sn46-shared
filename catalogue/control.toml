@@ -124,3 +124,34 @@ field = "event=CostRowFlagged"
 class = "serious"
 severity = "warning"
 check = "price_move"
+
+[[rule]]
+starts = "epoch boundary recorded"
+field = "event=BoundaryRecorded"
+class = "ignore"
+
+[[rule]]
+starts = "epoch boundary not recorded"
+field = "event=BoundaryFailed"
+class = "serious"
+severity = "critical"
+check = "epoch_boundary"
+
+[[rule]]
+starts = "validator keys bound"
+field = "event=ValidatorBound"
+class = "routine"
+floor = 20
+
+[[rule]]
+starts = "ledger endpoint refused a request"
+field = "event=LedgerRequestRefused"
+class = "routine"
+floor = 60
+
+[[rule]]
+starts = "a cost row's card was not loaded"
+field = "event=CostRowLoadRefused"
+class = "serious"
+severity = "warning"
+check = "price_read"

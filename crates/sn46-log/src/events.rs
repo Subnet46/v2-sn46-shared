@@ -399,6 +399,37 @@ events! {
             "provider price needs a look",
             serious(Severity::Warning, "price_move"),
             20;
+        /// An epoch boundary's watermark and work set were recorded (ADR 0026). `epoch` is the
+        /// boundary's key, `late` the missed boundaries recorded with it, `backfilled` the work
+        /// sets built for watermarks that had none.
+        BoundaryRecorded {
+            epoch: u64, to_seq: u64, late: u32, backfilled: u32,
+        } => Info, "epoch boundary recorded", Class::Ignore, 5;
+        /// A boundary could not be recorded (`why`: `chain`, `ledger`, `backlog`, `order`,
+        /// `cut`): validators burn while it lasts.
+        BoundaryFailed {
+            why: &'static str, detail: Detail,
+        } => Error,
+            "epoch boundary not recorded",
+            serious(Severity::Critical, "epoch_boundary"),
+            5;
+        /// A validator bound its signer and auditor keys to its hotkey.
+        ValidatorBound {
+            hotkey: Hotkey, generation: u64,
+        } => Info, "validator keys bound", routine(20), 20;
+        /// The ledger endpoint refused a request (`why`: `unsigned`, `time`, `no binding`,
+        /// `signature`, `permit`, `no metagraph`, `role`, `rate`, `route`, `body`, `generation`).
+        LedgerRequestRefused {
+            hotkey: Opt<Hotkey>, why: &'static str,
+        } => Warn, "ledger endpoint refused a request", routine(60), 20;
+        /// The card carrying a price check's cost rows was not loaded (`why`: `superseded`,
+        /// `proposed`, `missing_cost`, `gate`, `store`): the rows stay as they are.
+        CostRowLoadRefused {
+            model: Model, why: &'static str,
+        } => Warn,
+            "a cost row's card was not loaded",
+            serious(Severity::Warning, "price_read"),
+            5;
     }
 }
 
