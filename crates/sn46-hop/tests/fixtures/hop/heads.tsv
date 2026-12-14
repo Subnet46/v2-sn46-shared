@@ -1,0 +1,45 @@
+busy_no_room_for_a_body	429	{"refusal":"busy","group":{"id":0,"capacity":0,"in_flight":0}}
+busy_group_full	429	{"refusal":"busy","group":{"id":259,"capacity":20,"in_flight":20}}
+busy_group_over	429	{"refusal":"busy","group":{"id":259,"capacity":20,"in_flight":23}}
+busy_group_without_capacity	429	{"refusal":"busy","group":{"id":259,"capacity":0,"in_flight":0}}
+busy_group_with_room	429	{"refusal":"busy","group":{"id":259,"capacity":20,"in_flight":4}}
+busy_group_zero_with_room	429	{"refusal":"busy","group":{"id":0,"capacity":20,"in_flight":4}}
+envelope_malformed	403	{"refusal":"envelope","error":"malformed"}
+envelope_signature	403	{"refusal":"envelope","error":"signature"}
+envelope_delegation	403	{"refusal":"envelope","error":"delegation"}
+envelope_destination	403	{"refusal":"envelope","error":"destination"}
+envelope_payee	403	{"refusal":"envelope","error":"payee"}
+envelope_expired	403	{"refusal":"envelope","error":"expired"}
+envelope_replay	403	{"refusal":"envelope","error":"replay"}
+envelope_body	403	{"refusal":"envelope","error":"body"}
+envelope_cache_full	403	{"refusal":"envelope","error":"cache_full"}
+envelope_lifetime_too_long	403	{"refusal":"envelope","error":"lifetime_too_long"}
+too_large_upload_unread	413	{"refusal":"too_large","limit_bytes":17825792}
+too_large_provider_limit	413	{"refusal":"too_large","limit_bytes":10485760}
+no_key	503	{"refusal":"no_key","provider":"deepinfra"}
+fault_invalid_output_limit	502	{"status":400,"message":"invalid output limit"}
+fault_unreadable_request	502	{"status":400,"message":"unreadable request"}
+fault_no_key	502	{"status":0,"message":"no key"}
+fault_unreachable	502	{"status":0,"message":"the provider could not be reached"}
+provider_400_context	502	{"status":400,"message":"This model's maximum context length is 131072 tokens"}
+provider_400_capital_context	502	{"status":400,"message":"Context window exceeded"}
+provider_400_other	502	{"status":400,"message":"max_tokens must be positive"}
+provider_413	502	{"status":413,"message":"request entity too large"}
+provider_413_context	502	{"status":413,"message":"the context is too large"}
+provider_422	502	{"status":422,"message":"unprocessable: bad tool schema"}
+provider_429	502	{"status":429,"message":"rate limit reached"}
+provider_401	502	{"status":401,"message":"invalid api key"}
+provider_402	502	{"status":402,"message":"insufficient balance"}
+provider_403	502	{"status":403,"message":"forbidden"}
+provider_408	502	{"status":408,"message":""}
+provider_504	502	{"status":504,"message":"upstream timed out"}
+provider_500	502	{"status":500,"message":"internal error"}
+provider_404	502	{"status":404,"message":"model not found"}
+provider_503	502	{"status":503,"message":"overloaded"}
+unreadable_empty	502	
+unreadable_not_json	502	<html>bad gateway</html>
+unreadable_busy_without_group	429	{"refusal":"busy"}
+unreadable_unknown_refusal	429	{"refusal":"later"}
+unreadable_refusal_with_another_field	503	{"refusal":"no_key","provider":"deepinfra","extra":1}
+unreadable_fault_with_another_field	502	{"status":400,"message":"x","provider":"y"}
+unreadable_fault_without_message	502	{"status":400}
