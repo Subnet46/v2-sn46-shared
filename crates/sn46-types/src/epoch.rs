@@ -186,6 +186,11 @@ impl Pool {
 /// declaration order, lines ascending by (UID, hotkey), model lines by (model, rate version),
 /// top-ups by hotkey, no maps, every 64-bit amount a decimal string. The hash chain over summaries
 /// is a SHA-256 of those bytes.
+///
+/// There are two spellings, told apart by the `work` field alone. A summary signed before work
+/// sets were recorded has none, and is written without the field: exactly the bytes it was signed
+/// with, so its hash, its signature and the auditor's verdict over it hold for ever. Every summary
+/// since carries it, right after the watermarks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochSummary {
     /// The epoch whose work this pays for (by watermark).
@@ -196,6 +201,12 @@ pub struct EpochSummary {
     /// SHA-256 of the previous summary's bytes, so balances form a chain. All zero for the first.
     pub previous: [u8; 32],
     pub watermarks: Watermarks,
+    /// SHA-256 of the work set the close read: the settlements in `(from_seq, to_seq]` as the
+    /// ledger endpoint recorded them at the boundary (ADR 0026). Validators closing one range
+    /// agree on it, so another hash shows a validator was fed other inputs. `None` only in a
+    /// summary signed before work sets were recorded; whether an epoch's summary must have one
+    /// is the audit's to say, from whether the epoch has a recorded work set.
+    pub work: Option<[u8; 32]>,
     pub pool: Pool,
     pub burn_uid: Uid,
     pub burn_weight: u16,
@@ -333,6 +344,10 @@ mod summary_wire {
         previous: String,
         from_seq: Dec,
         to_seq: Dec,
+        /// Left out, never `null`, when the summary has none: the spelling from before the field
+        /// existed, which stored summaries keep.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work: Option<String>,
         alpha_rao: Dec,
         units_per_alpha: Dec,
         burn_uid: Uid,
@@ -383,6 +398,7 @@ mod summary_wire {
                 previous: hex(&s.previous),
                 from_seq: Dec::of(s.watermarks.from_seq()),
                 to_seq: Dec::of(s.watermarks.to_seq()),
+                work: s.work.as_ref().map(|work| hex(work)),
                 alpha_rao: Dec::of(s.pool.alpha_rao()),
                 units_per_alpha: Dec::of(s.pool.units_per_alpha()),
                 burn_uid: s.burn_uid,
@@ -437,12 +453,15 @@ mod summary_wire {
                 .iter()
                 .map(|t| Ok(TopUp { hotkey: t.hotkey, amount: t.amount.owed()? }))
                 .collect::<Result<_, SummaryBytesError>>()?;
+            let work =
+                self.work.as_deref().map(unhex).map(|w| w.ok_or(SummaryBytesError::Malformed));
             Ok(EpochSummary {
                 claim_epoch: self.claim_epoch,
                 pay_epoch: self.pay_epoch,
                 mode: self.mode,
                 previous: unhex(&self.previous).ok_or(SummaryBytesError::Malformed)?,
                 watermarks,
+                work: work.transpose()?,
                 pool: Pool::try_new(inputs).map_err(|_| SummaryBytesError::Malformed)?,
                 burn_uid: self.burn_uid,
                 burn_weight: self.burn_weight,
@@ -841,6 +860,7 @@ mod tests {
             mode: ConsensusMode::Yuma,
             previous: [0xab; 32],
             watermarks: Watermarks::new(10, 20).unwrap(),
+            work: Some([0xcd; 32]),
             pool: Pool::new(PoolInputs {
                 alpha_rao: 147_600_000_000,
                 units_per_alpha: 4_544_000_000,
@@ -868,6 +888,39 @@ mod tests {
         assert_eq!(EpochSummary::parse(padded.as_bytes()), Err(SummaryBytesError::Malformed));
         let extra = text.replacen('{', "{\"x\":1,", 1);
         assert_eq!(EpochSummary::parse(extra.as_bytes()), Err(SummaryBytesError::Malformed));
+    }
+
+    #[test]
+    fn the_work_hash_is_spelled_one_way_and_left_out_when_there_is_none() {
+        let s = summary();
+        let text = String::from_utf8(s.to_bytes()).unwrap();
+        let field = format!("\"to_seq\":\"20\",\"work\":\"{}\",\"alpha_rao\"", "cd".repeat(32));
+        assert!(text.contains(&field), "hex, right after the watermarks: {text}");
+        let parse = |text: &str| EpochSummary::parse(text.as_bytes());
+        let short = text.replacen(&"cd".repeat(32), &"cd".repeat(31), 1);
+        assert_eq!(parse(&short), Err(SummaryBytesError::Malformed));
+        let upper = text.replacen(&"cd".repeat(32), &"CD".repeat(32), 1);
+        assert_eq!(parse(&upper), Err(SummaryBytesError::Malformed));
+        let twice = text.replacen(
+            "\"alpha_rao\"",
+            &format!("\"work\":\"{}\",\"alpha_rao\"", "cd".repeat(32)),
+            1,
+        );
+        assert_eq!(parse(&twice), Err(SummaryBytesError::Malformed));
+        let moved = text.replacen(&field, "\"to_seq\":\"20\",\"alpha_rao\"", 1).replacen(
+            "\"burn_uid\"",
+            &format!("\"work\":\"{}\",\"burn_uid\"", "cd".repeat(32)),
+            1,
+        );
+        assert_eq!(parse(&moved), Err(SummaryBytesError::NotCanonical), "one place only");
+        // Without the field it is the spelling from before work sets were recorded: another
+        // document, with no work hash, never this one.
+        let without = text.replacen(&field, "\"to_seq\":\"20\",\"alpha_rao\"", 1);
+        let legacy = EpochSummary { work: None, ..s };
+        assert_eq!(parse(&without), Ok(legacy.clone()));
+        assert_eq!(legacy.to_bytes(), without.as_bytes());
+        let null = text.replacen(&format!("\"{}\"", "cd".repeat(32)), "null", 1);
+        assert_eq!(parse(&null), Err(SummaryBytesError::NotCanonical), "absent is never null");
     }
 
     #[test]
