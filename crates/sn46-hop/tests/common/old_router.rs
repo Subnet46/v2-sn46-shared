@@ -3,9 +3,15 @@
 //! flow's own are not in reach of this crate. The tests and the fuzz targets hold the new readers
 //! to it.
 
-use sn46_hop::format::{FormatError, GroupNow, Refused};
+use sn46_hop::classify::{Signal, Verdict, classify};
+use sn46_hop::format::{
+    FINISH_BYTES_MAX, FIRST, FormatError, GroupNow, HopComment, META_BYTES_MAX, Meta, Refused,
+    model_id_ok,
+};
 use sn46_hop::head::{Head, Meaning};
 use sn46_hop::http::ProviderFault;
+use sn46_hop::sse::{EVENT_BYTES_MAX, Splitter};
+use sn46_hop::stream::{HopItem, HopReader};
 use sn46_types::error::{ClientFaultKind, Scrubbed};
 use sn46_types::ids::Model;
 use sn46_types::outcome::AttemptFailure;
@@ -99,4 +105,197 @@ pub fn reads(head: &Result<Head, FormatError>) -> Today {
         // Only a proxy with `head.rs` writes these: never the customer's fault.
         Ok(Head::UploadUnfinished { .. } | Head::ProxyFault { .. }) => UNAVAILABLE,
     }
+}
+
+/// What kind of item the router hands its flow (`sn46-flow`'s `ItemKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Unreadable,
+    Done,
+    Error,
+    Final,
+    Data,
+}
+
+/// What the router's attempt reader told the flow about a stream, in order (`sn46-flow`'s
+/// `Event`): the customer's bytes are the items', the settlement reads the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Did {
+    FirstOutput,
+    Item {
+        bytes: Vec<u8>,
+        token: bool,
+        estimated: u32,
+        kind: Kind,
+    },
+    /// The meta, and its JSON as kept for a canary's answer.
+    Report {
+        meta: Meta,
+        raw: Option<String>,
+    },
+    Broken,
+}
+
+/// `attempt.rs` `read_event`, 274-299: the item of a data event, and whether it starts the output.
+pub fn item(stream: bool, raw: &[u8], data: &[u8], verdict: &Verdict<'_>) -> (Did, bool) {
+    let kind = match verdict.signal {
+        _ if verdict.unreadable => Kind::Unreadable,
+        Signal::Done => Kind::Done,
+        Signal::Error => Kind::Error,
+        Signal::TokenTerminal | Signal::Terminal if stream => Kind::Final,
+        _ => Kind::Data,
+    };
+    let token = matches!(verdict.signal, Signal::Token | Signal::TokenTerminal);
+    let starts = matches!(verdict.signal, Signal::Token | Signal::TokenTerminal | Signal::Terminal);
+    let bytes = if stream { raw.to_vec() } else { data.to_vec() };
+    let item = Did::Item { bytes, token, estimated: verdict.own_tokens(), kind };
+    (item, starts || (!stream && kind == Kind::Data))
+}
+
+#[derive(Debug, Default)]
+pub struct Reading {
+    meta: Option<Meta>,
+    meta_raw: Option<String>,
+    output: bool,
+    out: Vec<Did>,
+}
+
+impl Reading {
+    pub fn data(&mut self, stream: bool, raw: &[u8], data: &[u8], verdict: &Verdict<'_>) {
+        let (item, starts) = item(stream, raw, data, verdict);
+        self.out.push(item);
+        if !self.output && starts {
+            self.output = true;
+            self.out.push(Did::FirstOutput);
+        }
+    }
+
+    pub fn first(&mut self, stream: bool) {
+        if !stream && !self.output {
+            self.output = true;
+            self.out.push(Did::FirstOutput);
+        }
+    }
+}
+
+/// `format.rs` `hop_comment` with `Meta::from_block` and `Meta::check` as they stood (revision
+/// 8f6e195, the one the router at 8e0f010 pinned), frozen here: the readers under test call
+/// today's, and an oracle that did too would follow every change to it.
+fn old_hop_comment(block: &[u8]) -> Result<Option<HopComment>, FormatError> {
+    if block == FIRST || FIRST.strip_suffix(b"\n") == Some(block) {
+        return Ok(Some(HopComment::First));
+    }
+    if !block.starts_with(b": sn46-meta") {
+        return Ok(None);
+    }
+    if block.len() > META_BYTES_MAX {
+        return Err(FormatError::TooLong);
+    }
+    let body = block.strip_prefix(b": sn46-meta v1 ").ok_or(FormatError::Malformed)?;
+    let json = body.strip_suffix(b"\n\n").or_else(|| body.strip_suffix(b"\n")).unwrap_or(body);
+    if json.contains(&b'\n') {
+        return Err(FormatError::Malformed);
+    }
+    let meta: Meta = serde_json::from_slice(json).map_err(|_| FormatError::Malformed)?;
+    if let Some(usage) = meta.usage {
+        usage.tokens()?;
+    }
+    let model_ok = meta.raw_model.as_deref().is_none_or(model_id_ok);
+    let finish_ok = meta.finish.as_ref().is_none_or(|f| {
+        f.len() <= FINISH_BYTES_MAX && f.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    });
+    if !model_ok || !finish_ok {
+        return Err(FormatError::Range);
+    }
+    Ok(Some(HopComment::Meta(meta)))
+}
+
+/// `attempt.rs` `read_event` as it stood (252-273): the comment branch and the brace split.
+fn old_read_event(stream: bool, raw: &[u8], data: Option<&[u8]>, r: &mut Reading) {
+    let Some(data) = data else {
+        match old_hop_comment(raw) {
+            Ok(Some(HopComment::Meta(meta))) => {
+                r.meta = Some(meta);
+                let text = String::from_utf8_lossy(raw);
+                let json = text.trim_end().split_once('{').map(|(_, rest)| format!("{{{rest}"));
+                r.meta_raw = json;
+            }
+            Ok(Some(HopComment::First)) => r.first(stream),
+            _ => {}
+        }
+        return;
+    };
+    r.data(stream, raw, data, &classify(data));
+}
+
+/// `attempt.rs` `read_stream` as it stood (211-250), the body's frames given as `chunks`.
+pub fn old_reader(stream: bool, chunks: &[&[u8]]) -> Vec<Did> {
+    let mut splitter = Splitter::new(EVENT_BYTES_MAX);
+    let mut reading = Reading::default();
+    let mut sent = Vec::new();
+    for chunk in chunks {
+        let split = splitter.feed(chunk, |e| old_read_event(stream, e.raw, e.data, &mut reading));
+        if split.is_err() {
+            sent.push(Did::Broken);
+            return sent;
+        }
+        sent.append(&mut reading.out);
+    }
+    let _ = splitter.finish(|e| old_read_event(stream, e.raw, e.data, &mut reading));
+    sent.append(&mut reading.out);
+    sent.push(match reading.meta.take() {
+        Some(meta) => Did::Report { meta, raw: reading.meta_raw.take() },
+        None => Did::Broken,
+    });
+    sent
+}
+
+/// Whether no event of `bytes` is over the reader's limit.
+pub fn splits(bytes: &[u8]) -> bool {
+    Splitter::new(EVENT_BYTES_MAX).feed(bytes, |_| {}).is_ok()
+}
+
+/// Holds the new reader to the old one on `bytes`, read in the chunks `cut` and whole.
+pub fn assert_read_as_before(stream: bool, bytes: &[u8], cut: &[&[u8]]) {
+    let old = old_reader(stream, cut);
+    assert_eq!(new_reader(stream, cut), old);
+    // Read whole it is the same, unless an event over the limit breaks the stream: either reader
+    // hands on what a chunk completed once that chunk is read, so what comes out before the
+    // break goes by the chunks, for both alike.
+    if splits(bytes) {
+        assert_eq!(new_reader(stream, &[bytes]), old);
+    }
+}
+
+pub fn on_item(stream: bool, item: HopItem<'_>, r: &mut Reading) {
+    match item {
+        HopItem::First => r.first(stream),
+        HopItem::Data { raw, data, verdict } => r.data(stream, raw, data, &verdict),
+        HopItem::Meta { meta, raw_json } => {
+            r.meta = Some(meta);
+            r.meta_raw = Some(raw_json.to_owned());
+        }
+    }
+}
+
+/// The same reader on [`HopReader`]: what is left of `read_stream` and `read_event`.
+pub fn new_reader(stream: bool, chunks: &[&[u8]]) -> Vec<Did> {
+    let mut reader = HopReader::new();
+    let mut reading = Reading::default();
+    let mut sent = Vec::new();
+    for chunk in chunks {
+        if reader.feed(chunk, |item| on_item(stream, item, &mut reading)).is_err() {
+            sent.push(Did::Broken);
+            return sent;
+        }
+        sent.append(&mut reading.out);
+    }
+    let end = reader.end(|item| on_item(stream, item, &mut reading));
+    sent.append(&mut reading.out);
+    assert_eq!(end.is_ok(), reading.meta.is_some(), "the end says whether a meta was read");
+    sent.push(match reading.meta.take() {
+        Some(meta) => Did::Report { meta, raw: reading.meta_raw.take() },
+        None => Did::Broken,
+    });
+    sent
 }

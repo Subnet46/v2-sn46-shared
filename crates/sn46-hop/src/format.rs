@@ -511,7 +511,7 @@ impl Completion {
 
 /// Whether a provider's model id, as the proxy passes it on, is safe to keep and log: bounded,
 /// and only the characters model ids use.
-fn model_id_ok(model: &str) -> bool {
+pub fn model_id_ok(model: &str) -> bool {
     model.len() <= RAW_MODEL_BYTES_MAX
         && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
 }

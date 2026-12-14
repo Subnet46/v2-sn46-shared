@@ -5,6 +5,7 @@
 //!   out, borrowed from the chunk when they lie in it.
 //! - [`classify`]: what one event means (token, terminal, error, done), its usage counts, the
 //!   provider's model id and the text lengths, in one strict pass.
+//! - [`stream`]: the two ends of a hop stream: the proxy's writer and the router's reader.
 //! - [`tap`]: the per-stream totals and the router's reader of a hop stream.
 //! - [`format`]: `sn46-first`, `sn46-meta v1`, the refusal bodies, `/v1/state` and the completion
 //!   query and pages.
@@ -37,4 +38,5 @@ pub mod limits;
 pub mod replay;
 pub mod signed;
 pub mod sse;
+pub mod stream;
 pub mod tap;

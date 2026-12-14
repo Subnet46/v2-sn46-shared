@@ -11,11 +11,19 @@
 //! [`Head::from_legacy`] to what the router's `attempt.rs` made of it before (`refusal`,
 //! `proxy_busy`, `proxy_refused`, `full_numbers`: transcribed in `common/old_router.rs` and as the
 //! table in [`expected`], cited by line at the router's revision 8e0f010).
+//!
+//! Then the streams: the captured ones through [`HopReader`] against the router's reader as it
+//! stood (`attempt.rs` `read_stream` and `read_event`, transcribed beside the table), whole, cut
+//! at every byte and in every chunking tried; [`HopWriter`] writing the captured streams again
+//! byte for byte; and the writer into the reader, split at every byte offset.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+use sn46_hop::classify::{Signal, classify};
 use sn46_hop::format::{EnvelopeWord, FIRST, GroupNow, HopUsage, Meta, Refused};
 use sn46_hop::head::{Head, Meaning, ProxyWhy, UploadEnd};
 use sn46_hop::http::{PROVIDER_FAULT_STATUS, ProviderFault};
+use sn46_hop::sse::{EVENT_BYTES_MAX, Splitter};
+use sn46_hop::stream::{DONE, HopItem, HopReader, HopWriter, NoMeta};
 use sn46_log::trace::ProxyTimings;
 use sn46_types::error::ClientFaultKind;
 use sn46_types::ids::Provider;
@@ -23,7 +31,8 @@ use sn46_types::outcome::AttemptFailure;
 
 mod common;
 use common::old_router::{
-    ACCOUNT, BUSY, TIMEOUT, Today, UNAVAILABLE, old_full_numbers, old_refusal, reads, rejected,
+    ACCOUNT, BUSY, Did, Kind, TIMEOUT, Today, UNAVAILABLE, assert_read_as_before, new_reader,
+    old_full_numbers, old_reader, old_refusal, reads, rejected, splits,
 };
 
 const HEADS: &str = include_str!("fixtures/hop/heads.tsv");
@@ -444,5 +453,342 @@ fn an_old_fault_of_any_status_reads_as_the_router_read_it() {
             let head = Head::from_legacy(502, &body);
             assert_eq!(reads(&head), old_refusal(502, &body), "{status} {message}");
         }
+    }
+}
+
+/// `bytes` in pieces of `size`.
+fn pieces(bytes: &[u8], size: usize) -> Vec<&[u8]> {
+    bytes.chunks(size).collect()
+}
+
+/// Every captured stream, the unrelayable answer's lone meta line included.
+fn all_streams() -> Vec<(&'static str, &'static [u8])> {
+    let mut streams: Vec<_> = captured_streams().into_iter().map(|(n, b, _)| (n, b)).collect();
+    streams.push(("failed", FAILED));
+    streams
+}
+
+#[test]
+fn the_new_reader_does_with_every_captured_stream_what_the_old_one_did() {
+    for (name, bytes) in all_streams() {
+        for stream in [true, false] {
+            let whole = old_reader(stream, &[bytes]);
+            assert!(matches!(whole.last(), Some(Did::Report { .. })), "{name}");
+            assert_eq!(new_reader(stream, &[bytes]), whole, "{name}");
+            // Split in two at every byte, and in pieces of a few sizes.
+            for at in 0..=bytes.len() {
+                let (head, tail) = bytes.split_at(at);
+                assert_eq!(new_reader(stream, &[head, tail]), whole, "{name} split at {at}");
+            }
+            for size in [1, 2, 3, 7, 64, 1_000] {
+                assert_eq!(new_reader(stream, &pieces(bytes, size)), whole, "{name} by {size}");
+                assert_eq!(old_reader(stream, &pieces(bytes, size)), whole, "{name} by {size}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_captured_stream_cut_at_any_byte_is_read_as_the_old_reader_read_it() {
+    for (name, bytes) in all_streams() {
+        for stream in [true, false] {
+            for end in 0..bytes.len() {
+                let cut = &bytes[..end];
+                let old = old_reader(stream, &[cut]);
+                assert_eq!(new_reader(stream, &[cut]), old, "{name} cut at {end}");
+                assert_eq!(new_reader(stream, &pieces(cut, 5)), old, "{name} cut at {end}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_streamed_answer_reaches_the_customer_frame_for_frame_with_its_item_before_first_output() {
+    let did = new_reader(true, &[STREAM]);
+    let (_, _, meta) = captured_streams().remove(0);
+    let frames: Vec<&[u8]> = STREAM.split_inclusive(|b| *b == b'\n').collect();
+    // Every block is one line and a blank one: the frames are the pairs of lines.
+    let blocks: Vec<Vec<u8>> = frames.chunks(2).map(|pair| pair.concat()).collect();
+    assert_eq!(blocks.len(), 9);
+    let item = |block: usize, token: bool, estimated: u32, kind: Kind| Did::Item {
+        bytes: blocks[block].clone(),
+        token,
+        estimated,
+        kind,
+    };
+    let raw = String::from_utf8(blocks[8].clone()).unwrap();
+    let raw = raw.trim_end().strip_prefix(": sn46-meta v1 ").unwrap().to_owned();
+    let expected = vec![
+        // The role chunk carries no token: sent on, no output yet.
+        item(0, false, 0, Kind::Data),
+        // Block 1 is `: sn46-first`: on a stream the output begins with the item after it.
+        item(2, true, 2, Kind::Data),
+        Did::FirstOutput,
+        item(3, true, 1, Kind::Data),
+        item(4, true, 2, Kind::Data),
+        // ADR 0025: the end of the content and the usage are held with the end marker.
+        item(5, false, 0, Kind::Final),
+        item(6, false, 0, Kind::Final),
+        item(7, false, 0, Kind::Done),
+        Did::Report { meta, raw: Some(raw) },
+    ];
+    assert_eq!(did, expected);
+    assert_eq!(blocks[1], FIRST);
+    assert_eq!(blocks[7], DONE);
+}
+
+#[test]
+fn a_document_begins_at_the_first_output_comment_and_is_the_events_payload() {
+    for (name, bytes, meta) in captured_streams() {
+        if !name.ends_with("document") {
+            continue;
+        }
+        let did = new_reader(false, &[bytes]);
+        let [
+            Did::FirstOutput,
+            Did::Item { bytes: document, token, kind, .. },
+            Did::Report { meta: read, .. },
+        ] = did.as_slice()
+        else {
+            panic!("{name}: {did:?}");
+        };
+        assert_eq!(*kind, Kind::Data, "{name}");
+        assert!(!*token, "{name}: a document is not a token event");
+        assert!(document.starts_with(b"{\"id\":\"chatcmpl-") && document.ends_with(b"}"), "{name}");
+        let event = [b"data: ", document.as_slice(), b"\n\n"].concat();
+        assert!(bytes.windows(event.len()).any(|window| window == event), "{name}");
+        assert_eq!(read, &meta, "{name}");
+    }
+}
+
+/// Writes `bytes` again with a [`HopWriter`], block by block as the pump made them: the first
+/// mark, cleaned events as they are (or the document's event), the proxy's own end marker after
+/// a cut, the meta line.
+fn written_again(bytes: &[u8], document: bool, cut: bool) -> Vec<u8> {
+    let mut writer = HopWriter::new();
+    let mut out = Vec::new();
+    let mut reader = HopReader::new();
+    let mut splitter = Splitter::new(EVENT_BYTES_MAX);
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    splitter.feed(bytes, |event| blocks.push(event.raw.to_vec())).unwrap();
+    for block in &blocks {
+        let mut items = 0;
+        reader
+            .feed(block, |item| {
+                items += 1;
+                out.extend_from_slice(&match item {
+                    HopItem::First => writer.first(),
+                    HopItem::Data { data, .. } if document => writer.document(data).unwrap(),
+                    HopItem::Data { raw, .. } if cut && raw == DONE => writer.done(),
+                    HopItem::Data { raw, .. } => writer.data(raw),
+                    HopItem::Meta { meta, .. } => writer.meta(&meta),
+                });
+            })
+            .unwrap();
+        assert_eq!(items, 1, "every block of a captured stream is the hop's");
+    }
+    assert_eq!(reader.end(|_| panic!("nothing is left")), Ok(()));
+    out
+}
+
+#[test]
+fn the_writer_writes_every_captured_stream_again_byte_for_byte() {
+    for (name, bytes, _) in captured_streams() {
+        let again = written_again(bytes, name.ends_with("document"), name.starts_with("cut"));
+        assert_eq!(again, bytes, "{name}");
+    }
+    assert_eq!(&HopWriter::new().failed()[..], FAILED);
+    assert_eq!(written_again(FAILED, false, false), FAILED);
+}
+
+/// An item with its bytes owned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Got {
+    First,
+    Data { raw: Vec<u8>, data: Vec<u8>, signal: Signal },
+    Meta { meta: Meta, raw_json: String },
+}
+
+fn got(item: HopItem<'_>) -> Got {
+    match item {
+        HopItem::First => Got::First,
+        HopItem::Data { raw, data, verdict } => {
+            assert_eq!(verdict, classify(data));
+            Got::Data { raw: raw.to_vec(), data: data.to_vec(), signal: verdict.signal }
+        }
+        HopItem::Meta { meta, raw_json } => Got::Meta { meta, raw_json: raw_json.to_owned() },
+    }
+}
+
+/// Everything a reader gets from `chunks`, and how the stream ended.
+fn read_all(chunks: &[&[u8]]) -> (Vec<Got>, Result<(), NoMeta>) {
+    let mut reader = HopReader::new();
+    let mut items = Vec::new();
+    for chunk in chunks {
+        reader.feed(chunk, |item| items.push(got(item))).unwrap();
+    }
+    let end = reader.end(|item| items.push(got(item)));
+    (items, end)
+}
+
+fn token(text: &str) -> Vec<u8> {
+    format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\n")
+        .into_bytes()
+}
+
+fn data(raw: &[u8], signal: Signal) -> Got {
+    let payload = raw.strip_prefix(b"data: ").unwrap().strip_suffix(b"\n\n").unwrap();
+    Got::Data { raw: raw.to_vec(), data: payload.to_vec(), signal }
+}
+
+fn meta_got(meta: &Meta) -> Got {
+    let raw_json = String::from_utf8(serde_json::to_vec(meta).unwrap()).unwrap();
+    Got::Meta { meta: meta.clone(), raw_json }
+}
+
+/// A stream from `write`, read back whole and split in two at every byte offset.
+fn round_trip(write: impl Fn(&mut HopWriter) -> Vec<Vec<u8>>, expected: &[Got]) {
+    let sent = write(&mut HopWriter::new()).concat();
+    for at in 0..=sent.len() {
+        let (head, tail) = sent.split_at(at);
+        assert_eq!(read_all(&[head, tail]), (expected.to_vec(), Ok(())), "split at {at}");
+    }
+    assert_eq!(read_all(&pieces(&sent, 1)), (expected.to_vec(), Ok(())));
+}
+
+#[test]
+fn a_written_stream_with_a_cut_reads_back_at_every_split() {
+    let meta = captured_meta(false, "kimi-k3.1-pro", Some("length"));
+    let role = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    let (one, two) = (token("Hel"), token("lo \\u00e9\\n"));
+    let write = |writer: &mut HopWriter| {
+        vec![
+            writer.data(role).to_vec(),
+            writer.first().to_vec(),
+            // Two cleaned events sent as one piece.
+            writer.data(&[one.clone(), two.clone()].concat()).to_vec(),
+            writer.done().to_vec(),
+            writer.meta(&meta).to_vec(),
+        ]
+    };
+    let expected = [
+        data(role, Signal::Other),
+        Got::First,
+        data(&one, Signal::Token),
+        data(&two, Signal::Token),
+        data(DONE, Signal::Done),
+        meta_got(&meta),
+    ];
+    round_trip(write, &expected);
+}
+
+#[test]
+fn a_written_document_reads_back_at_every_split() {
+    let meta = captured_meta(true, "deepseek-ai/DeepSeek-V4.1-Flash", Some("stop"));
+    let document =
+        br#"{"choices":[{"index":0,"message":{"content":"Hi"},"finish_reason":"stop"}]}"#;
+    let write = |writer: &mut HopWriter| {
+        vec![
+            writer.first().to_vec(),
+            writer.document(document).unwrap().to_vec(),
+            writer.meta(&meta).to_vec(),
+        ]
+    };
+    let event = [b"data: ", &document[..], b"\n\n"].concat();
+    let payload = Got::Data { raw: event, data: document.to_vec(), signal: Signal::Terminal };
+    round_trip(write, &[Got::First, payload, meta_got(&meta)]);
+}
+
+#[test]
+fn a_written_failure_reads_back_as_a_report_that_nothing_is_whole() {
+    round_trip(|writer| vec![writer.failed().to_vec()], &[meta_got(&failed_meta())]);
+    assert!(!failed_meta().complete);
+}
+
+#[test]
+fn keep_alives_other_comments_and_bare_fields_are_dropped() {
+    let one = token("a");
+    let meta = captured_meta(false, "kimi-k3.1-pro", Some("length"));
+    let line = meta.to_line().unwrap();
+    let noise: [&[u8]; 5] =
+        [b": keep-alive\n\n", b":\n\n", b"event: ping\n\n", b"\n", b": sn46-firstly\n\n"];
+    let mut sent = Vec::new();
+    for part in [&one[..], FIRST, &one[..], &line[..]] {
+        for comment in noise {
+            sent.extend_from_slice(comment);
+        }
+        sent.extend_from_slice(part);
+    }
+    let expected =
+        vec![data(&one, Signal::Token), Got::First, data(&one, Signal::Token), meta_got(&meta)];
+    for at in 0..=sent.len() {
+        let (head, tail) = sent.split_at(at);
+        assert_eq!(read_all(&[head, tail]), (expected.clone(), Ok(())), "split at {at}");
+        for stream in [true, false] {
+            assert_eq!(new_reader(stream, &[head, tail]), old_reader(stream, &[head, tail]));
+        }
+    }
+}
+
+#[test]
+fn a_stream_without_a_meta_line_is_missing_one_and_a_cut_meta_line_is_incomplete() {
+    let one = token("a");
+    let meta = captured_meta(true, "deepseek-ai/DeepSeek-V4.1-Flash", Some("stop"));
+    let line = meta.to_line().unwrap();
+    assert_eq!(read_all(&[]), (vec![], Err(NoMeta::Missing)));
+    assert_eq!(read_all(&[&one]).1, Err(NoMeta::Missing));
+    let named = b": sn46-meta".len();
+    for kept in 0..line.len() {
+        let sent = [&one[..], &line[..kept]].concat();
+        let (items, end) = read_all(&[&sent]);
+        // Without its blank line, or its last line end, the whole line still reads.
+        let whole = kept >= line.len() - 2;
+        let expected = match kept {
+            _ if whole => Ok(()),
+            _ if kept >= named => Err(NoMeta::Incomplete),
+            // Not yet recognisable as a meta line: a comment like any other.
+            _ => Err(NoMeta::Missing),
+        };
+        assert_eq!(end, expected, "{kept} bytes of the meta line");
+        assert_eq!(items.len(), 1 + usize::from(whole), "{kept}");
+        assert_eq!(new_reader(true, &[&sent]), old_reader(true, &[&sent]), "{kept}");
+    }
+}
+
+#[test]
+fn a_meta_of_another_version_is_incomplete_and_the_last_readable_meta_stands() {
+    let meta = captured_meta(true, "deepseek-ai/DeepSeek-V4.1-Flash", Some("stop"));
+    let line = meta.to_line().unwrap();
+    let other = String::from_utf8(line.clone()).unwrap().replace("sn46-meta v1", "sn46-meta v2");
+    assert_eq!(read_all(&[other.as_bytes()]), (vec![], Err(NoMeta::Incomplete)));
+    // An unreadable one before or after a readable one changes nothing.
+    assert_eq!(read_all(&[other.as_bytes(), &line]), (vec![meta_got(&meta)], Ok(())));
+    assert_eq!(read_all(&[&line, other.as_bytes()]), (vec![meta_got(&meta)], Ok(())));
+    // Two that read: both are handed over, and the reader of the old code kept the last too.
+    let later = Meta { complete: false, finish: None, ..meta.clone() };
+    let sent = [line.clone(), later.to_line().unwrap()].concat();
+    assert_eq!(read_all(&[&sent]).0, vec![meta_got(&meta), meta_got(&later)]);
+    let old = old_reader(true, &[&sent]);
+    assert!(matches!(old.last(), Some(Did::Report { meta, .. }) if *meta == later));
+    assert_eq!(new_reader(true, &[&sent]), old);
+}
+
+/// Either reader hands on a chunk's events once the chunk is read: when an event over the limit
+/// breaks the stream, what came out before goes by the chunks, so the readers are compared in
+/// the same chunks and not across them.
+#[test]
+fn a_stream_broken_by_an_event_over_the_limit_is_read_as_before_in_the_same_chunks() {
+    let one = token("a");
+    let over = [b"data: ", &vec![b'x'; EVENT_BYTES_MAX][..], b"\n\n"].concat();
+    let sent = [&one[..], &over[..]].concat();
+    assert!(!splits(&sent) && splits(&one));
+    let cut = [&one[..], &over[..]];
+    for stream in [true, false] {
+        let apart = new_reader(stream, &cut);
+        assert!(apart.len() > 1 && apart.last() == Some(&Did::Broken), "{}", apart.len());
+        assert_eq!(new_reader(stream, &[&sent]), vec![Did::Broken]);
+        assert_eq!(old_reader(stream, &[&sent]), vec![Did::Broken]);
+        assert_read_as_before(stream, &sent, &cut);
+        assert_read_as_before(stream, &sent, &[&sent]);
     }
 }
