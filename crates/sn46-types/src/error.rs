@@ -174,7 +174,9 @@ impl Failure {
     ///   wrong one;
     /// - when every slot was busy the customer is told to slow down (429); when attempts timed out,
     ///   504; any other mix, 503. Which miner or provider failed, and why, is never said;
-    /// - an internal fault is a 500 with no detail;
+    /// - a money store that did not answer in time is our hiccup and passes: 503 with
+    ///   `Retry-After`, like a router with no capacity; any other internal fault is a 500 with no
+    ///   detail;
     /// - a customer who left is told nothing: `None`.
     pub fn public(&self) -> Option<PublicError> {
         let public = match self {
@@ -226,9 +228,10 @@ impl Failure {
             Self::Client(fault) => PublicError::Rejected(fault.clone()),
             Self::Interrupted(FaultSide::Miner | FaultSide::Router) => PublicError::Interrupted,
             Self::CustomerLeft => return None,
-            Self::Internal(
-                InternalFault::MoneyStore | InternalFault::Registry | InternalFault::Bug,
-            ) => PublicError::Internal,
+            Self::Internal(InternalFault::MoneyStore) => {
+                PublicError::Unavailable { retry_after_secs: 5 }
+            }
+            Self::Internal(InternalFault::Registry | InternalFault::Bug) => PublicError::Internal,
         };
         Some(public)
     }
@@ -932,6 +935,36 @@ mod tests {
                 .retry_after_secs(),
             Some(30)
         );
+    }
+
+    /// A money store that did not answer in time is ours and passes: the customer is told to come
+    /// back in 5 s, with the same answer as a router with no capacity, before any stream began.
+    /// The other internal faults stay a 500 with no detail.
+    #[test]
+    fn a_money_store_that_did_not_answer_is_a_503_with_retry_after() {
+        let public = Failure::Internal(InternalFault::MoneyStore).public().unwrap();
+        assert_eq!(public, PublicError::Unavailable { retry_after_secs: 5 });
+        assert_eq!((public.status(), public.retry_after_secs()), (Some(503), Some(5)));
+        let json =
+            r#"{"error":{"message":"upstream capacity unavailable","type":"service_unavailable"}}"#;
+        assert_eq!(public.to_json(), json);
+        let mut sse = Vec::new();
+        public.write_sse(&mut sse);
+        assert_eq!(sse, format!("data: {json}\n\n").into_bytes());
+        assert_eq!(
+            Failure::Internal(InternalFault::MoneyStore).label(),
+            "internal_money_store",
+            "the access label still says what failed"
+        );
+        for fault in [InternalFault::Registry, InternalFault::Bug] {
+            let public = Failure::Internal(fault).public().unwrap();
+            assert_eq!(public, PublicError::Internal);
+            assert_eq!((public.status(), public.retry_after_secs()), (Some(500), None));
+            assert_eq!(
+                public.to_json(),
+                r#"{"error":{"message":"internal error","type":"server_error"}}"#
+            );
+        }
     }
 
     #[test]

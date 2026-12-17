@@ -139,7 +139,9 @@ impl Meta {
         }
         let body = block.strip_prefix(META_PREFIX).ok_or(FormatError::Malformed)?;
         let json = body.strip_suffix(b"\n\n").or_else(|| body.strip_suffix(b"\n")).unwrap_or(body);
-        if json.contains(&b'\n') {
+        // Objects only: serde's derived readers would also take a struct's fields, the meta's or
+        // those of its usage, timings or group, as a positional array.
+        if json.contains(&b'\n') || !crate::head::only_objects(json) {
             return Err(FormatError::Malformed);
         }
         let meta: Self = serde_json::from_slice(json).map_err(|_| FormatError::Malformed)?;
@@ -511,7 +513,7 @@ impl Completion {
 
 /// Whether a provider's model id, as the proxy passes it on, is safe to keep and log: bounded,
 /// and only the characters model ids use.
-fn model_id_ok(model: &str) -> bool {
+pub fn model_id_ok(model: &str) -> bool {
     model.len() <= RAW_MODEL_BYTES_MAX
         && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
 }
