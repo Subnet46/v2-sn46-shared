@@ -45,8 +45,8 @@ impl Served {
         }
     }
 
-    /// Decisions: the customer pays for a completed answer and for what was generated before they
-    /// cancelled; never for a stream that broke on our side or the miner's.
+    /// Older records included charges on cancellation. Retain that decoding contract.
+    /// New settlements use the narrower completed-only rule in compute().
     pub const fn charges_customer(&self) -> bool {
         !matches!(self, Self::Interrupted { .. })
     }
@@ -128,8 +128,13 @@ impl Settlement {
         let (tokens, _) = self.served.billed();
         let rate = self.terms.rate();
         let held = self.terms.amount();
-        let priced =
-            if self.served.charges_customer() { rate.price().priced(tokens) } else { Amount::ZERO };
+        // A disconnect can also mean that a gateway rejected the stream. The provider
+        // still earns its payout below. Only a completed response may debit a customer.
+        let completed = matches!(
+            self.served,
+            Served::Completed { .. } | Served::CompletedUncounted { .. }
+        );
+        let priced = if completed { rate.price().priced(tokens) } else { Amount::ZERO };
         let charged = priced.min(held);
         let shortfall = priced.checked_sub(charged).unwrap_or(Amount::ZERO);
         // Our own keys (the house) are paid nothing: the cost is ours (P3).
@@ -140,7 +145,7 @@ impl Settlement {
         let settled = Settled { priced, charged, shortfall, owed, fresh: true };
         settled.debug_check(held);
         // The decisions, restated as checks.
-        if !self.served.charges_customer() {
+        if !completed {
             debug_assert_eq!(settled.charged, Amount::ZERO, "a broken stream is never charged");
         }
         if !self.served.pays_miner() {
@@ -285,10 +290,10 @@ mod tests {
             settle(Served::Completed { provider: tok, ours: None }, big, Funding::Cash),
             (price, pay, 0)
         );
-        // cancelled: customer pays for what was generated, miner paid
+        // cancelled: customer pays nothing, miner paid
         assert_eq!(
             settle(Served::Cancelled { delivered: tok }, big, Funding::Cash),
-            (price, pay, 0)
+            (0, pay, 0)
         );
         // broke on the miner's side: nobody pays, nobody is paid
         assert_eq!(
